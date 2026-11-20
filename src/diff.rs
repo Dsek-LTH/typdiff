@@ -121,7 +121,31 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
             let old_b = &old_range[oi];
             let old_text = old_b.diff_text().unwrap();
             let new_text = new_b.diff_text().unwrap();
-            let spans = word_diff(&old_text, &new_text);
+            // For term items, diff the term and the description separately with
+            // the `:` separator as a fixed Equal span between them. The colon is
+            // term-list syntax and must never be absorbed into a diff wrapper,
+            // which would make the output a syntax error.
+            let spans = match (old_b, new_b) {
+                (
+                    Block::TermItem {
+                        term: old_term,
+                        description: old_desc,
+                    },
+                    Block::TermItem {
+                        term: new_term,
+                        description: new_desc,
+                    },
+                ) => {
+                    let mut spans = word_diff(old_term, new_term);
+                    spans.push(DiffSpan {
+                        tag: SpanTag::Equal,
+                        text: ": ".into(),
+                    });
+                    spans.extend(word_diff(old_desc, new_desc));
+                    coalesce_spans(spans)
+                }
+                _ => word_diff(&old_text, &new_text),
+            };
             results.push(DiffResult::Modified {
                 kind: old_b.kind(),
                 spans,

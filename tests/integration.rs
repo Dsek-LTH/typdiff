@@ -228,3 +228,46 @@ fn test_indented_line_comment_does_not_split_paragraph() {
     // A whitespace-only line would be treated as a paragraph break by Typst.
     assert!(!output.contains("\n  \n"));
 }
+
+// The `:` separating term from description is term-list syntax and must stay
+// outside the #diff-added[...] / #diff-deleted[...] wrappers; otherwise the
+// term-list parser sees no colon and reports "expected colon".
+
+#[test]
+fn test_term_item_added_parses() {
+    let old = "";
+    let new = "/ term: desc\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(output.contains("/ #diff-added[term]: #diff-added[desc]"));
+}
+
+#[test]
+fn test_term_item_deleted_parses() {
+    let old = "/ term: desc\n";
+    let new = "";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(output.contains("/ #diff-deleted[term]: #diff-deleted[desc]"));
+}
+
+#[test]
+fn test_term_item_replaced_keeps_colon_outside_diff_wrapper() {
+    // Fully different term and description: the similarity ratio drops below 0.5,
+    // so the item becomes Delete + Add. Before the fix this rendered
+    // "/ #diff-deleted[alpha: foo bar]" — the colon inside the wrapper, which the
+    // term-list parser rejects ("expected colon"). It must stay bare.
+    let old = "/ alpha: foo bar\n";
+    let new = "/ beta: baz qux\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.lines().any(|l| l == "/ #diff-deleted[alpha]: #diff-deleted[foo bar]")
+            && output.lines().any(|l| l == "/ #diff-added[beta]: #diff-added[baz qux]"),
+        "expected exact diffed term lines in output:\n{output}"
+    );
+}
+

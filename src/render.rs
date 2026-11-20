@@ -131,12 +131,16 @@ fn render_added_or_deleted(block: &Block, tag: DiffTag, out: &mut String) {
             write!(out, "#{}[{}]", func, escape_content(body_text, escape_refs)).unwrap();
         }
         Block::TermItem { term, description } => {
+            // The `:` is term-list syntax: it must stay outside the diff
+            // wrapper, or the term-list parser sees no colon ("expected
+            // colon"). See https://github.com/sou1118/typdiff/issues/70
             out.push_str("/ ");
+            write!(out, "#{}[{}]", func, escape_content(term, escape_refs)).unwrap();
+            out.push_str(": ");
             write!(
                 out,
-                "#{}[{}: {}]",
+                "#{}[{}]",
                 func,
-                escape_content(term, escape_refs),
                 escape_content(description, escape_refs)
             )
             .unwrap();
