@@ -1,6 +1,8 @@
 use similar::{Algorithm, ChangeTag, DiffOp, TextDiff};
 
-use crate::{Block, DiffResult, DiffSpan, SpanTag, TypstLabel};
+use crate::{
+    Block, DiffResult, DiffSpan, SpanTag, TypstLabel, decompose_func_call, resolution_clause_prefix,
+};
 
 /// Diff two sequences of blocks, returning a list of diff results.
 ///
@@ -86,10 +88,40 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
                 Some(t) => t,
                 None => continue,
             };
-            let ratio = text_similarity(&old_text, &new_text);
-            if ratio >= 0.5 {
-                candidates.push((oi, ni, ratio));
+            // Func-call blocks pair only when their scaffolds are identical:
+            // the rendered spans keep a single copy of the scaffold, so a
+            // scaffold difference would be silently dropped. Letting the pair
+            // through would lose e.g. a function rename.
+            let mut scaffold_matched = false;
+            if let (
+                Block::FuncCall {
+                    content: old_content,
+                },
+                Block::FuncCall {
+                    content: new_content,
+                },
+            ) = (old_b, new_b)
+            {
+                let (Some(old_segs), Some(new_segs)) = (
+                    decompose_func_call(old_content),
+                    decompose_func_call(new_content),
+                ) else {
+                    continue;
+                };
+                if old_segs.scaffold != new_segs.scaffold {
+                    continue;
+                }
+                scaffold_matched = true;
             }
+            let ratio = text_similarity(&old_text, &new_text);
+            // Identical scaffolds make pairing safe regardless of how
+            // dissimilar the contents are (e.g. "hello" vs "goodbye" scores
+            // far below the 0.5 threshold) — the contents are exactly what
+            // should be diffed.
+            if ratio < 0.5 && !scaffold_matched {
+                continue;
+            }
+            candidates.push((oi, ni, ratio));
         }
     }
 
@@ -144,6 +176,49 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
                     spans.extend(word_diff(old_desc, new_desc));
                     coalesce_spans(spans)
                 }
+                // For list items starting with the resolution-clause word
+                // `att`, that word is fixed Equal structure (like the term
+                // item's colon) and only the rest is word-diffed. If either
+                // side lacks the prefix, the whole body is diffed normally so
+                // the clause's change of shape stays visible.
+                (
+                    Block::ListItem {
+                        body_text: old_body,
+                    },
+                    Block::ListItem {
+                        body_text: new_body,
+                    },
+                ) => {
+                    match (
+                        resolution_clause_prefix(old_body),
+                        resolution_clause_prefix(new_body),
+                    ) {
+                        (Some(old_fixed), Some(new_fixed)) => {
+                            let mut spans = vec![DiffSpan {
+                                tag: SpanTag::Equal,
+                                text: old_fixed.into(),
+                            }];
+                            spans.extend(word_diff(
+                                &old_body[old_fixed.len()..],
+                                &new_body[new_fixed.len()..],
+                            ));
+                            coalesce_spans(spans)
+                        }
+                        _ => word_diff(&old_text, &new_text),
+                    }
+                }
+                // For func calls, the code scaffold is fixed Equal structure
+                // and only the content-block arguments are word-diffed, so the
+                // scaffold can never end up inside a diff wrapper.
+                (
+                    Block::FuncCall {
+                        content: old_content,
+                    },
+                    Block::FuncCall {
+                        content: new_content,
+                    },
+                ) => build_func_call_spans(old_content, new_content)
+                    .unwrap_or_else(|| word_diff(&old_text, &new_text)),
                 _ => word_diff(&old_text, &new_text),
             };
             results.push(DiffResult::Modified {
@@ -156,19 +231,64 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
     }
 }
 
+/// Build the spans for a paired func-call block: fixed `Equal` scaffold parts
+/// around the word-diff of each content-block argument.
+///
+/// The pairing gate in `process_replace` guarantees both sides decompose to
+/// segments with identical scaffolds; the `debug_assert` catches a gate that
+/// stops honoring that, and the `None` return degrades to a plain word diff of
+/// the whole block instead of a panic.
+fn build_func_call_spans(old_content: &str, new_content: &str) -> Option<Vec<DiffSpan>> {
+    let old_segs = decompose_func_call(old_content)?;
+    let new_segs = decompose_func_call(new_content)?;
+    debug_assert_eq!(
+        old_segs.scaffold, new_segs.scaffold,
+        "func-call pairing requires identical scaffolds"
+    );
+    if old_segs.scaffold != new_segs.scaffold {
+        return None;
+    }
+
+    let mut spans = Vec::new();
+    for (seg_index, (old_seg, new_seg)) in old_segs
+        .contents
+        .iter()
+        .zip(new_segs.contents.iter())
+        .enumerate()
+    {
+        spans.push(DiffSpan {
+            tag: SpanTag::Equal,
+            text: old_segs.scaffold[seg_index].clone(),
+        });
+        spans.extend(word_diff(old_seg, new_seg));
+    }
+    spans.push(DiffSpan {
+        tag: SpanTag::Equal,
+        text: old_segs.scaffold.last().unwrap().clone(),
+    });
+    Some(coalesce_spans(spans))
+}
+
 /// Tokenize text for diffing: ASCII alphanumeric runs form word tokens,
 /// everything else (CJK characters, punctuation, whitespace) becomes an
 /// individual single-character token.
 ///
-/// Typst code expressions (`#func[...]`, `#func(...)`), references (`@label`),
-/// labels (`<label>`), inline equations (`$...$`), and escape sequences
-/// (`\x`) are treated as atomic tokens so the diff never fragments valid
-/// Typst syntax.
+/// Typst code expressions (`#func(...)`, references (`@label`), labels
+/// (`<label>`), inline equations (`$...$`), and escape sequences (`\x`) are
+/// treated as atomic tokens so the diff never fragments valid Typst syntax.
+/// The trailing content block of a call (`#func[...]`) is recursed into: the
+/// code part `#func(...)` stays atomic, while the bracket interior is
+/// tokenized as normal markup so nested calls and words inside it are diffed.
 ///
 /// This gives word-level granularity for Latin text while allowing
 /// character-level precision for CJK text (which has no whitespace boundaries).
 fn tokenize_mixed(s: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
+    tokenize_mixed_inner(s, &mut tokens);
+    tokens
+}
+
+fn tokenize_mixed_inner<'a>(s: &'a str, tokens: &mut Vec<&'a str>) {
     let mut i = 0;
 
     while i < s.len() {
@@ -176,7 +296,11 @@ fn tokenize_mixed(s: &str) -> Vec<&str> {
         let c_len = c.len_utf8();
 
         if c == '#' {
-            // Typst code expression: #identifier followed by [...] and/or (...)
+            // Typst code expression: #identifier followed by (...) groups.
+            // A trailing content block `[...]` is NOT consumed into the token:
+            // the code scaffold stays one atomic token, the bracket interior is
+            // tokenized recursively (so nested calls and words inside it are
+            // diffed), and the closing `]` becomes its own token.
             let start = i;
             i += 1; // skip '#'
             if i < s.len() && s[i..].chars().next().unwrap().is_ascii_alphabetic() {
@@ -189,18 +313,41 @@ fn tokenize_mixed(s: &str) -> Vec<&str> {
                         break;
                     }
                 }
-                // Consume trailing bracket [...] and paren (...) groups
+                // Consume trailing paren (...) groups
                 while i < s.len() {
                     let next = s[i..].chars().next().unwrap();
-                    if next == '[' {
-                        i = skip_balanced(s, i, '[', ']');
-                    } else if next == '(' {
+                    if next == '(' {
                         i = skip_balanced(s, i, '(', ')');
                     } else {
                         break;
                     }
                 }
                 tokens.push(&s[start..i]);
+                if i < s.len() && s[i..].starts_with('[') {
+                    match skip_balanced_checked(s, i, '[', ']') {
+                        Some(end) => {
+                            let interior = &s[i + 1..end - 1];
+                            i = end;
+                            // The opening bracket must be its own token (not
+                            // merged into the `#func` prefix): a callee rename
+                            // then deletes the balanced `#func` token, and the
+                            // bracket is never carried inside a diff wrapper,
+                            // where an unbalanced `[` in code context would
+                            // swallow the wrapper's closing bracket.
+                            tokens.push("[");
+                            tokenize_mixed_inner(interior, tokens);
+                            tokens.push("]");
+                        }
+                        None => {
+                            // Unclosed bracket: cannot recurse safely; keep the
+                            // whole remainder as one token (replacing the
+                            // scaffold prefix just pushed).
+                            tokens.pop();
+                            tokens.push(&s[start..]);
+                            i = s.len();
+                        }
+                    }
+                }
             } else {
                 // Standalone '#'
                 tokens.push(&s[start..i]);
@@ -257,14 +404,23 @@ fn tokenize_mixed(s: &str) -> Vec<&str> {
             i += c_len;
         }
     }
-
-    tokens
 }
 
 /// Skip over a balanced delimiter group starting at position `i`.
 /// Returns the position after the closing delimiter.
 /// If unbalanced, returns the end of the string.
-fn skip_balanced(s: &str, start: usize, open: char, close: char) -> usize {
+pub(crate) fn skip_balanced(s: &str, start: usize, open: char, close: char) -> usize {
+    skip_balanced_checked(s, start, open, close).unwrap_or(s.len())
+}
+
+/// Like [`skip_balanced`], but returns `None` when the group is unbalanced
+/// (no matching close at depth 0).
+pub(crate) fn skip_balanced_checked(
+    s: &str,
+    start: usize,
+    open: char,
+    close: char,
+) -> Option<usize> {
     let mut i = start;
     let mut depth: i32 = 0;
 
@@ -285,12 +441,12 @@ fn skip_balanced(s: &str, start: usize, open: char, close: char) -> usize {
         } else if c == close {
             depth -= 1;
             if depth == 0 {
-                return i + c_len;
+                return Some(i + c_len);
             }
         }
         i += c_len;
     }
-    i
+    None
 }
 
 /// Byte length of the inline equation at the start of `s`, if it is closed.
@@ -581,12 +737,42 @@ mod tests {
 
     #[test]
     fn test_tokenize_typst_funccall_atomic() {
+        // The code part `#footnote` stays one token; the trailing content
+        // bracket is tokenized recursively so its interior can be diffed.
         let tokens = tokenize_mixed("before #footnote[https://example.com] after");
-        // #footnote[...] should be a single token
         assert!(
-            tokens.iter().any(|t| t.starts_with("#footnote[")),
-            "expected atomic #footnote[...] token, got: {tokens:?}"
+            tokens.iter().any(|t| *t == "#footnote"),
+            "expected atomic #footnote token, got: {tokens:?}"
         );
+        assert!(tokens.contains(&"["));
+    }
+
+    #[test]
+    fn test_tokenize_nested_func_calls_recurse() {
+        let tokens = tokenize_mixed("here #outer[a #inner[b] c] tail");
+        assert_eq!(
+            tokens,
+            vec![
+                "here", " ", "#outer", "[", "a", " ", "#inner", "[", "b", "]", " ", "c", "]", " ",
+                "tail",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tokenize_unclosed_func_bracket_stays_atomic() {
+        // An unclosed bracket cannot be recursed into safely; keep the whole
+        // remainder as one token.
+        let tokens = tokenize_mixed("#outer[unclosed");
+        assert_eq!(tokens, vec!["#outer[unclosed"]);
+    }
+
+    #[test]
+    fn test_tokenize_space_before_bracket_stays_literal() {
+        // `#outer [a]` — the space breaks the call attachment, so the bracket
+        // is plain markup, not a recursed content argument.
+        let tokens = tokenize_mixed("#outer [a]");
+        assert_eq!(tokens, vec!["#outer", " ", "[", "a", "]"]);
     }
 
     #[test]

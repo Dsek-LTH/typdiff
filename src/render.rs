@@ -1,6 +1,8 @@
 use std::fmt::Write;
 
-use crate::{Block, BlockKind, DiffResult, DiffSpan, SpanTag, TypstLabel};
+use crate::{
+    Block, BlockKind, DiffResult, DiffSpan, SpanTag, TypstLabel, resolution_clause_prefix,
+};
 
 const PREAMBLE: &str = r##"#let diff-added(body) = {
   set text(fill: rgb("#0000ff"))
@@ -124,7 +126,20 @@ fn render_added_or_deleted(block: &Block, tag: DiffTag, out: &mut String) {
         }
         Block::ListItem { body_text } => {
             out.push_str("- ");
-            write!(out, "#{}[{}]", func, escape_content(body_text, escape_refs)).unwrap();
+            // The dsek resolution-clause word `att` is fixed boilerplate and
+            // stays outside the wrapper, like the `/` and `:` of term lists.
+            match resolution_clause_prefix(body_text) {
+                Some(fixed) => {
+                    out.push_str(fixed);
+                    let rest = &body_text[fixed.len()..];
+                    if !rest.is_empty() {
+                        write!(out, "#{}[{}]", func, escape_content(rest, escape_refs)).unwrap();
+                    }
+                }
+                None => {
+                    write!(out, "#{}[{}]", func, escape_content(body_text, escape_refs)).unwrap();
+                }
+            }
         }
         Block::EnumItem { number, body_text } => {
             write_enum_prefix(*number, out);

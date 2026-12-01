@@ -213,9 +213,29 @@ after the field log was reconciled.
 "#;
     let output = run_diff(old, new);
 
-    assert!(output.contains("#diff-deleted[#footnote["));
+    // Recursive tokenization diffs the footnote interior at word level while
+    // the equal #ref(...) call stays bare — its label must not be escaped on
+    // the deleted side.
+    assert!(output.contains("editors#footnote["));
+    assert!(output.contains("#diff-deleted[Earlier]#diff-added[Current]"));
     assert!(output.contains("#ref(<sec-bridge-ledger>, supplement: [])"));
     assert!(!output.contains("#ref(\\<sec-bridge-ledger>"));
+}
+
+#[test]
+fn test_nested_func_call_content_diffs_recursively() {
+    let old = "#outer[here is some content #inner[and here is some more content]]\n";
+    let new = "#outer[here is some content #inner[and here is some less content]]\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    // The innermost changed words get wrapped; the inner and outer calls stay
+    // intact as scaffold.
+    assert!(
+        output.contains("#inner[and here is some #diff-deleted[more]#diff-added[less] content]"),
+        "expected word-level diff inside the nested call:\n{output}"
+    );
+    assert!(!output.contains("#diff-deleted[#inner[") && !output.contains("#diff-added[#inner["));
 }
 
 #[test]
@@ -265,9 +285,157 @@ fn test_term_item_replaced_keeps_colon_outside_diff_wrapper() {
 
     assert!(parses(&output), "output did not parse:\n{output}");
     assert!(
-        output.lines().any(|l| l == "/ #diff-deleted[alpha]: #diff-deleted[foo bar]")
-            && output.lines().any(|l| l == "/ #diff-added[beta]: #diff-added[baz qux]"),
+        output
+            .lines()
+            .any(|l| l == "/ #diff-deleted[alpha]: #diff-deleted[foo bar]")
+            && output
+                .lines()
+                .any(|l| l == "/ #diff-added[beta]: #diff-added[baz qux]"),
         "expected exact diffed term lines in output:\n{output}"
     );
 }
 
+#[test]
+fn test_func_call_content_arg_diffs() {
+    let old = "#foo(arg: [hello])\n";
+    let new = "#foo(arg: [goodbye])\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(output.contains("#foo(arg: [#diff-deleted[hello]#diff-added[goodbye]])"));
+}
+
+#[test]
+fn test_func_call_multiple_content_args() {
+    let old = "#foo(a: [one], b: [two])\n";
+    let new = "#foo(a: [ONE], b: [two])\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(output.contains("#diff-deleted[one]#diff-added[ONE]"));
+    // The unchanged second argument stays bare (Equal), inside its scaffold.
+    assert!(output.contains("b: [two])"));
+}
+
+#[test]
+fn test_func_call_scaffold_rename_does_not_pair() {
+    let old = "#foo(a: [x])\n";
+    let new = "#bar(a: [x])\n";
+    let output = run_diff(old, new);
+
+    // A renamed scaffold must not pair: the diff spans render only one
+    // scaffold, so pairing would silently drop the rename.
+    assert!(
+        !output
+            .lines()
+            .any(|l| l.contains("#foo(a: [#diff") || l.contains("#bar(a: [#diff")),
+        "scaffold paired into a modified block:\n{output}"
+    );
+    // Falls back to whole-block delete + add: deleted code is commented out,
+    // added code passes through bare.
+    assert!(output.contains("// #foo(a: [x])"));
+    assert!(output.contains("#bar(a: [x])"));
+}
+
+#[test]
+fn test_func_call_without_content_args_stays_atomic() {
+    let old = "#set text(size: 1em)\n";
+    let new = "#set text(size: 2em)\n";
+    let output = run_diff(old, new);
+
+    // Whole-block delete + add, not a modified block: deleted code is
+    // commented out, added code passes through bare.
+    assert!(!output.contains("#set text(size: #diff"));
+    assert!(output.contains("// #set text(size: 1em)"));
+    assert!(output.contains("#set text(size: 2em)"));
+}
+
+#[test]
+fn test_trailing_content_func_call_diffs() {
+    let old = "#footnote[hello]\n";
+    let new = "#footnote[goodbye]\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(output.contains("#footnote[#diff-deleted[hello]#diff-added[goodbye]]"));
+}
+
+#[test]
+fn test_trailing_content_after_args_diffs() {
+    let old = "#text(size: 10pt)[red]\n";
+    let new = "#text(size: 10pt)[blue]\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(output.contains("#text(size: 10pt)[#diff-deleted[red]#diff-added[blue]]"));
+}
+
+#[test]
+fn test_show_rule_body_stays_atomic() {
+    // A `[...]` after `=>` is not a trailing content argument: the whole
+    // block still falls back to delete + add.
+    let old = "#show heading: it => [#log]\n";
+    let new = "#show heading: it => [#log2]\n";
+    let output = run_diff(old, new);
+
+    assert!(!output.contains("#show heading: it => [#diff"));
+    assert!(output.contains("// #show heading: it => [#log]"));
+    assert!(output.contains("#show heading: it => [#log2]"));
+}
+
+// dsek resolutions: the `att` in `- att ...` clauses is fixed boilerplate and
+// must stay outside the diff wrappers, like the `/` and `:` of term lists.
+
+#[test]
+fn test_resolution_clause_modified_keeps_att_bare() {
+    let old = "- att raises the fee\n";
+    let new = "- att lowers the fee\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("- att #diff-deleted[raises]#diff-added[lowers] the fee"),
+        "expected att kept bare outside the diff:\n{output}"
+    );
+}
+
+#[test]
+fn test_resolution_clause_added_keeps_att_bare() {
+    let old = "";
+    let new = "- att blablabla\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("- att #diff-added[blablabla]"),
+        "output:\n{output}"
+    );
+}
+
+#[test]
+fn test_resolution_clause_deleted_keeps_att_bare() {
+    let old = "- att blablabla\n";
+    let new = "";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("- att #diff-deleted[blablabla]"),
+        "output:\n{output}"
+    );
+}
+
+#[test]
+fn test_resolution_clause_dropped_on_one_side_is_diffed() {
+    // If the clause stops being an `att`-clause while barely changing, the
+    // pair still forms and the disappearing `att` must show up as a diff.
+    let old = "- att keep this item\n";
+    let new = "- keep this item\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#diff-deleted[att"),
+        "expected att to be diffed when it disappears:\n{output}"
+    );
+}
