@@ -1134,7 +1134,72 @@ fn word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan> {
         })
         .collect();
 
-    coalesce_spans(raw_spans)
+    coalesce_spans(rediff_func_call_pairs(raw_spans))
+}
+
+/// True when the token is an atomic func call as emitted by `tokenize_mixed`:
+/// `#` + identifier + at least one `(...)` group, no trailing content block
+/// (the tokenizer pushes `[` as a separate token).
+fn is_func_call_token(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'#') {
+        return false;
+    }
+    let mut i = 1;
+    if !b.get(i).is_some_and(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'-' || b[i] == b'_') {
+        i += 1;
+    }
+    i < b.len() && b[i] == b'('
+}
+
+/// Re-diff paired atomic func-call tokens inside a token-level diff.
+///
+/// When a whole `#func(...)` token is deleted and its counterpart inserted
+/// (e.g. a `#table(...)` inside a trailing content block whose cells changed),
+/// emitting both whole calls as diff spans defeats word-level diffing of the
+/// interior. Instead, pair them through the same machinery block-level
+/// FuncCall pairs use: identical scaffolds word-diff each content-block
+/// argument, otherwise the structural group differ takes over. When neither
+/// can handle the pair, the original whole-token spans are kept.
+fn rediff_func_call_pairs(spans: Vec<DiffSpan>) -> Vec<DiffSpan> {
+    let mut result: Vec<DiffSpan> = Vec::with_capacity(spans.len());
+    let mut idx = 0;
+    while idx < spans.len() {
+        let span = &spans[idx];
+        // A Replace op surfaces as a Delete run followed by an Insert run (or
+        // the reverse). Only a single-token pair on each side can be a whole
+        // func call; longer runs keep the original spans.
+        let rediffed = match span.tag {
+            SpanTag::Equal => None,
+            SpanTag::Deleted | SpanTag::Inserted => {
+                let second = spans.get(idx + 1).filter(|s| {
+                    s.tag != span.tag
+                        && is_func_call_token(&span.text)
+                        && is_func_call_token(&s.text)
+                });
+                second.and_then(|s| {
+                    // `build_func_call_spans` takes (old, new); order by tag.
+                    let (old, new) = if span.tag == SpanTag::Deleted {
+                        (&span.text, &s.text)
+                    } else {
+                        (&s.text, &span.text)
+                    };
+                    build_func_call_spans(old, new).or_else(|| diff_code_fragments(old, new))
+                })
+            }
+        };
+        if let Some(inner) = rediffed {
+            result.extend(inner);
+            idx += 2;
+        } else {
+            result.push(span.clone());
+            idx += 1;
+        }
+    }
+    result
 }
 
 /// Merge adjacent spans that have the same tag.

@@ -239,6 +239,36 @@ fn test_nested_func_call_content_diffs_recursively() {
 }
 
 #[test]
+fn test_func_call_inside_trailing_content_diffs_recursively() {
+    // The final table in dsek-lth/styrdokument's policy-for-ekonomi: a
+    // trailing content block containing a #table(...) call whose own
+    // arguments are content blocks. A cell edit must diff inside the cell,
+    // not emit the whole #table(...) call as delete + add.
+    let old = concat!(
+        "#appendix(\"Resultatenheter och kostnadsställen\")[\n",
+        "  #table(\n",
+        "    columns: 3,\n",
+        "    [Aktivitetsutskottet], [AKTU], [Aktivitetsansvarig],\n",
+        "    [Cafémästeriet], [CAFE], [Cafémästaren],\n",
+        "  )\n",
+        "]\n",
+    );
+    let new = old.replace("[Cafémästeriet], [CAFE],", "[Cafémästeriet], [KAFE],");
+    let output = run_diff(old, &new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    // Only the changed cell is diffed; the table call itself stays Equal.
+    assert!(
+        output.contains("[#diff-deleted[CAFE]#diff-added[KAFE]]"),
+        "expected word-level diff inside the nested table cell:\n{output}"
+    );
+    assert!(
+        !output.contains("#diff-deleted[#table(") && !output.contains("#diff-added[#table("),
+        "the whole table call must not be wrapped:\n{output}"
+    );
+}
+
+#[test]
 fn test_indented_line_comment_does_not_split_paragraph() {
     let old = "First sentence.\n  // indented comment\nSecond sentence.\n";
     let new = "First sentence.\n  // indented comment\nSecond sentence changed.\n";
