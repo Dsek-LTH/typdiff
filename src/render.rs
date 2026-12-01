@@ -20,7 +20,17 @@ pub fn render(results: &[DiffResult]) -> String {
     out.push_str(PREAMBLE);
     out.push('\n');
 
+    // Consecutive list-like blocks render tight (a single newline), like the
+    // source; other block boundaries get a blank line (paragraph break).
+    // Parbreaks are filtered out before diffing, so breaks are inserted
+    // here instead.
+    let mut prev_list: Option<bool> = None;
     for result in results {
+        let is_list = is_list_like(result);
+        if !matches!((prev_list, is_list), (Some(true), true)) {
+            out.push('\n');
+        }
+        prev_list = Some(is_list);
         match result {
             DiffResult::Unchanged(block) => {
                 render_block(block, &mut out);
@@ -39,13 +49,28 @@ pub fn render(results: &[DiffResult]) -> String {
                 out.push('\n');
             }
         }
-        // Always add a blank line between blocks (paragraph break).
-        // Parbreaks are filtered out before diffing, so we insert them
-        // unconditionally here instead.
-        out.push('\n');
     }
 
     out
+}
+
+/// List-like results stay tight when consecutive (no paragraph break between
+/// list items).
+fn is_list_like(result: &DiffResult) -> bool {
+    match result {
+        DiffResult::Unchanged(block) | DiffResult::Added(block) | DiffResult::Deleted(block) => {
+            matches!(
+                block,
+                Block::ListItem { .. } | Block::EnumItem { .. } | Block::TermItem { .. }
+            )
+        }
+        DiffResult::Modified { kind, .. } => {
+            matches!(
+                kind,
+                BlockKind::ListItem | BlockKind::EnumItem { .. } | BlockKind::TermItem
+            )
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,11 +183,16 @@ fn render_added_or_deleted(block: &Block, tag: DiffTag, out: &mut String) {
         Block::RawBlock { content } | Block::Equation { content, .. } => {
             write!(out, "#{}[{}]", func, escape_content(content, escape_refs)).unwrap();
         }
-        // FuncCall represents code-mode expressions (#import, #show, etc.).
-        // Wrapping them in a content block would change their semantics,
-        // so we output added code as-is and deleted code as comments.
+        // FuncCall without content-block arguments is code-mode (#import,
+        // #show, etc.): wrapping it in a content block would change its
+        // semantics, so added code passes through bare and deleted code is
+        // commented. With content-block arguments (#appendix("…")[ … ],
+        // #footnote[...]) the brackets are markup: their interiors wrap like
+        // any added/deleted content, and the code scaffolds stay bare.
         Block::FuncCall { content } => {
-            if tag == DiffTag::Added {
+            if crate::decompose_func_call(content).is_some() {
+                render_func_call_content(content, func, escape_refs, out);
+            } else if tag == DiffTag::Added {
                 out.push_str(content);
             } else {
                 for line in content.lines() {
@@ -217,6 +247,98 @@ fn render_term_description(description: &str, func: &str, escape_refs: bool, out
     }
 }
 
+/// Render an added or deleted func call that has content-block arguments
+/// (`#appendix("…")[ … ]`, `#footnote[...]`): the code scaffolds (including
+/// the brackets themselves) stay bare, and each content-block interior is
+/// walked as markup — call tokens (`#quote(...)`, `#emph(...)`) stay bare
+/// with their content brackets, while bare `[square brackets]` in markup are
+/// literal text (they only mean content in code mode) and wrap together with
+/// the text around them. This keeps code never inside a wrapper, matching
+/// the modified path.
+fn render_func_call_content(content: &str, func: &str, escape_refs: bool, out: &mut String) {
+    let Some(segs) = crate::decompose_func_call(content) else {
+        out.push_str(content);
+        return;
+    };
+    for (i, scaffold) in segs.scaffold.iter().enumerate() {
+        out.push_str(scaffold);
+        if let Some(interior) = segs.contents.get(i) {
+            let mut run = String::new();
+            // A `[` is a content bracket only when it directly follows a
+            // call token; any other bracket is markup text. Brackets nest
+            // uniformly in the token stream, so a `]` closes whatever opener
+            // is innermost — the stack remembers whether that opener was a
+            // content bracket (bare `]`) or literal text (joins the run).
+            let mut prev_call = false;
+            let mut bracket_stack: Vec<bool> = Vec::new();
+            for tok in crate::diff::tokenize_mixed(interior) {
+                if tok == "[" {
+                    if prev_call {
+                        flush_content_run(&run, func, escape_refs, out);
+                        run.clear();
+                        bracket_stack.push(true);
+                        out.push_str(tok);
+                    } else {
+                        run.push_str(tok);
+                        bracket_stack.push(false);
+                    }
+                    prev_call = false;
+                } else if tok == "]" {
+                    if bracket_stack.pop().is_some_and(|content| content) {
+                        flush_content_run(&run, func, escape_refs, out);
+                        run.clear();
+                        out.push_str(tok);
+                    } else {
+                        run.push_str(tok);
+                    }
+                    prev_call = false;
+                } else if crate::diff::is_structural_token(tok) {
+                    flush_content_run(&run, func, escape_refs, out);
+                    run.clear();
+                    // Deleted content must not leave refs and labels live
+                    // (a deleted ref can fail to compile; a deleted label
+                    // would create a duplicate anchor) — match the modified
+                    // path's escape semantics.
+                    if escape_refs {
+                        if let Some(name) = tok.strip_prefix('@') {
+                            out.push_str("\\@");
+                            out.push_str(name);
+                            prev_call = false;
+                            continue;
+                        }
+                        if tok.starts_with('<') {
+                            // Deleted label: suppressed, like render_spans.
+                            prev_call = false;
+                            continue;
+                        }
+                    }
+                    out.push_str(tok);
+                    prev_call = tok.starts_with('#');
+                } else {
+                    run.push_str(tok);
+                    prev_call = false;
+                }
+            }
+            flush_content_run(&run, func, escape_refs, out);
+        }
+    }
+}
+
+/// Wrap one accumulated text run (if non-blank) with the diff wrapper;
+/// whitespace-only runs pass through verbatim (once).
+fn flush_content_run(run: &str, func: &str, escape_refs: bool, out: &mut String) {
+    let core = run.trim();
+    if core.is_empty() {
+        if !out.ends_with(char::is_whitespace) {
+            out.push_str(run);
+        }
+        return;
+    }
+    out.push_str(&run[..run.len() - run.trim_start().len()]);
+    write!(out, "#{}[{}]", func, escape_content(core, escape_refs)).unwrap();
+    out.push_str(&run[run.trim_end().len()..]);
+}
+
 /// Render a modified block with per-span diff markup.
 fn render_modified(kind: &BlockKind, spans: &[DiffSpan], out: &mut String) {
     match kind {
@@ -231,12 +353,18 @@ fn render_modified(kind: &BlockKind, spans: &[DiffSpan], out: &mut String) {
 }
 
 /// Render diff spans with markup for deleted/inserted text.
+///
+/// Whitespace renders outside the wrappers (`#diff-added[för]` reads better
+/// than `#diff-added[för ]`), and adjacent deleted/added wrappers glue: the
+/// whitespace *between* two diff spans is dropped, whitespace at the edges of
+/// a diff run renders raw (Typst collapses whitespace runs, so nothing
+/// doubles visually; the glue rule keeps the run's wrappers adjacent).
 fn render_spans(spans: &[DiffSpan], out: &mut String) {
     // Re-merge spans that would place an unbalanced code-context bracket
     // inside a wrapper (breaks the document); see stabilize_spans.
     let spans = &crate::diff::stabilize_spans(spans)[..];
     let mut prev_was_diff = false;
-    for span in spans {
+    for (idx, span) in spans.iter().enumerate() {
         if span.text.is_empty() {
             continue;
         }
@@ -251,23 +379,56 @@ fn render_spans(spans: &[DiffSpan], out: &mut String) {
                 out.push_str(&span.text);
                 prev_was_diff = false;
             }
-            SpanTag::Deleted => {
-                if is_label_only(&span.text) {
-                    // Nothing is emitted, so keep `prev_was_diff` tied to the
-                    // last actual output.
+            SpanTag::Deleted | SpanTag::Inserted => {
+                let deleted = span.tag == SpanTag::Deleted;
+                let (lead, core, trail) = crate::diff::split_ws_edges(&span.text);
+                if core.is_empty() {
+                    // Whitespace-only span: emit once, collapsed against the
+                    // previous output.
+                    if !out.ends_with(char::is_whitespace) {
+                        out.push_str(&span.text);
+                    }
                     continue;
                 }
-                write!(out, "#diff-deleted[{}]", escape_content(&span.text, true)).unwrap();
-                prev_was_diff = true;
-            }
-            SpanTag::Inserted => {
-                if is_label_only(&span.text) {
-                    out.push_str(&span.text);
+                // Leading whitespace: dropped after a wrapper (glue) or when
+                // the output already ends with whitespace, emitted otherwise
+                // (it separates two words).
+                if !prev_was_diff && !out.ends_with(char::is_whitespace) {
+                    out.push_str(lead);
+                }
+                if is_label_only(core) {
+                    if deleted {
+                        // Nothing is emitted, so keep `prev_was_diff` tied to
+                        // the last actual output.
+                        continue;
+                    }
+                    out.push_str(core);
                     prev_was_diff = false;
-                    continue;
+                } else {
+                    write!(
+                        out,
+                        "#{}[{}]",
+                        if deleted {
+                            "diff-deleted"
+                        } else {
+                            "diff-added"
+                        },
+                        escape_content(core, deleted)
+                    )
+                    .unwrap();
+                    prev_was_diff = true;
                 }
-                write!(out, "#diff-added[{}]", escape_content(&span.text, false)).unwrap();
-                prev_was_diff = true;
+                // Trailing whitespace: dropped between two diff spans (the
+                // wrappers glue), emitted at the end of a run.
+                if !spans.get(idx + 1).is_some_and(|next| {
+                    next.tag == SpanTag::Deleted || next.tag == SpanTag::Inserted
+                }) {
+                    out.push_str(trail);
+                    if !trail.is_empty() {
+                        // The wrapper's `]` is no longer the last character.
+                        prev_was_diff = false;
+                    }
+                }
             }
         }
     }

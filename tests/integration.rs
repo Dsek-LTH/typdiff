@@ -48,9 +48,56 @@ fn test_paragraph_word_change() {
     let output = run_diff(old, new);
     // Title should be unchanged.
     assert!(output.contains("= Title"));
-    // "old" should be deleted, "new" should be added.
-    assert!(output.contains("#diff-deleted[old]"));
-    assert!(output.contains("#diff-added[new]"));
+    // "old" should be deleted, "new" should be added (leading whitespace
+    // attaches to the following word).
+    assert!(output.contains("#diff-deleted[old]#diff-added[new]"));
+}
+
+#[test]
+fn test_dissimilar_sentence_runs_group_delete_insert() {
+    // When consecutive sentence pairs in a replace run are all dissimilar
+    // (below the threshold), they group: both old sentences struck in one
+    // wrapper, both new underlined in one (d.typ's -/-/+/+ shape, not -/+/-/+).
+    let old = "Vid dataintrång eller annat missbruk skall personen vars uppgifter utnyttjats underrättas om situationen direkt. Styrelsen är ansvarig för att berörda parter underrättas vid dataintrång eller missbruk.\n";
+    let new = "Vid dataintrång eller annan personuppgiftsincident ska styrelsen underrättas omedelbart. Styrelsen ska anmäla incidenten till myndigheten inom 72 timmar om den kan innebära en risk för de berörda.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#diff-deleted[Vid dataintrång eller annat missbruk skall personen vars uppgifter utnyttjats underrättas om situationen direkt. Styrelsen är ansvarig för att berörda parter underrättas vid dataintrång eller missbruk.]"),
+        "expected the old sentences grouped in one delete wrapper:\n{output}"
+    );
+    assert!(
+        output.contains("#diff-added[Vid dataintrång eller annan personuppgiftsincident ska styrelsen underrättas omedelbart. Styrelsen ska anmäla incidenten till myndigheten inom 72 timmar om den kan innebära en risk för de berörda.]"),
+        "expected the new sentences grouped in one insert wrapper:\n{output}"
+    );
+}
+
+#[test]
+fn test_rewritten_sentences_render_whole() {
+    let old = "I samband med att personuppgifterna hämtas skall godkännande från personen i fråga också hämtas. Samtycke måste lämnas aktivt.\n";
+    let new = "När samtycke är den rättsliga grunden ska samtycket hämtas i samband med att personuppgifterna samlas in. Samtycke måste lämnas aktivt.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#diff-deleted[I samband med att personuppgifterna hämtas skall godkännande från personen i fråga också hämtas.]#diff-added[När samtycke är den rättsliga grunden ska samtycket hämtas i samband med att personuppgifterna samlas in.]"),
+        "expected whole-sentence wrappers:\n{output}"
+    );
+    assert!(output.contains("Samtycke måste lämnas aktivt."));
+}
+
+#[test]
+fn test_similar_sentence_still_word_diffs() {
+    let old = "Uppgifterna raderas efter evenemanget. Vid dataintrång skall personen underrättas om situationen direkt.\n";
+    let new = "Uppgifterna raderas efter evenemanget. Vid dataintrång skall personen underrättas om situationen snarast.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#diff-deleted[direkt]#diff-added[snarast]"),
+        "expected word-level diff inside the similar sentence:\n{output}"
+    );
 }
 
 #[test]
@@ -109,8 +156,7 @@ fn test_multiline_paragraph_change() {
     let old = "First line and second part.\n";
     let new = "First line and third part.\n";
     let output = run_diff(old, new);
-    assert!(output.contains("#diff-deleted[second]"));
-    assert!(output.contains("#diff-added[third]"));
+    assert!(output.contains("#diff-deleted[second]#diff-added[third]"));
 }
 
 #[test]
@@ -121,11 +167,13 @@ fn test_inline_footnote_ref_to_funccall() {
     let old = "This is a fairly long paragraph that discusses various topics in some detail. The key finding was reported by Smith et al. in their landmark study @smith_2024. Further research is needed to confirm these results across different settings and conditions.\n\nAnother paragraph.\n";
     let new = "This is a fairly long paragraph that discusses various topics in some detail. The key finding was reported by Smith et al. in their landmark study #footnote[https://example.com/papers/smith2024.pdf accessed: 2025/01/15]. Further research is needed to confirm these results across different settings and conditions.\n\nAnother paragraph.\n";
     let output = run_diff(old, new);
-    // The surrounding text should be inline with diff spans (Modified), not whole-block Delete+Add
+    // The surrounding text should be inline with diff spans (Modified), not
+    // whole-block Delete+Add; the rewritten sentence pair renders whole.
     assert!(
-        output.contains("study #diff-deleted["),
+        output.contains("et al. #diff-deleted["),
         "surrounding text should be inline with diff spans: {output}"
     );
+    assert!(output.contains("Further research is needed to confirm these results"));
 }
 
 #[test]
@@ -136,7 +184,9 @@ fn test_inline_equation_is_deleted_whole() {
     let new = "The half-life for this isotope is quite short, as we discuss below.\n";
     let output = run_diff(old, new);
     assert!(
-        output.contains("#diff-deleted[is $t = 12.4 \"hour\"$ ]"),
+        output.contains(
+            "#diff-deleted[The half-life is $t = 12.4 \"hour\"$ for this isotope, which is short.]"
+        ),
         "equation should be deleted as one unit: {output}"
     );
     assert!(parses(&output), "output must compile: {output}");
@@ -194,7 +244,7 @@ Alpha beta gamma delta changed epsilon zeta eta theta.
 
     assert!(output.contains("<sample-anchor>"));
     assert!(output.contains("#diff-added[Inserted paragraph before old text.]"));
-    assert!(output.contains("Alpha beta gamma delta #diff-added[changed ]epsilon"));
+    assert!(output.contains("Alpha beta gamma delta #diff-added[changed] epsilon"));
     assert!(!output.contains("#diff-added[<sample-anchor>"));
     assert!(!output.contains("#diff-deleted[\\<sample-anchor>"));
 }
@@ -352,7 +402,7 @@ fn test_nested_att_item_edited_diffs_body() {
 
     assert!(parses(&output), "output did not parse:\n{output}");
     assert!(
-        output.contains("- att ansvara för tappsystemet#diff-added[ och kassaskåpet]."),
+        output.contains("- att ansvara för tappsystemet #diff-added[och kassaskåpet]."),
         "expected word-level diff inside the edited nested item:\n{output}"
     );
     // The unchanged sibling stays bare.
@@ -409,6 +459,65 @@ fn test_term_item_replaced_keeps_colon_outside_diff_wrapper() {
 }
 
 #[test]
+fn test_added_content_literal_brackets_wrap_with_text() {
+    // Bare [square brackets] in markup content are literal text (they only
+    // mean content in code mode): a [PLACEHOLDER] wraps together with its
+    // sentence instead of getting its own wrapper.
+    let old = "";
+    let new = "#appendix(\"X\")[\n  Text med [SYFTE] och [DATUM] plats.\n]\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#diff-added[Text med [SYFTE] och [DATUM] plats.]"),
+        "expected the placeholders inside the sentence wrapper:\n{output}"
+    );
+    assert!(!output.contains("[#diff-added[SYFTE]]"));
+}
+
+#[test]
+fn test_added_content_func_call_wraps_bracket_interiors() {
+    let old = "";
+    let new =
+        "#appendix(\"Standardtext\")[\n  Introtext.\n\n  #quote[\n    Samtyckestext.\n  ]\n]\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(output.contains("#appendix(\"Standardtext\")["));
+    assert!(output.contains("#diff-added[Introtext.]"));
+    assert!(output.contains("#quote[\n    #diff-added[Samtyckestext.]\n  ]"));
+}
+
+#[test]
+fn test_consecutive_list_items_render_tight() {
+    let old = "";
+    let new = "- Namn\n- E-postadress\n- År då studierna påbörjades\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains(
+            "- #diff-added[Namn]\n- #diff-added[E-postadress]\n- #diff-added[År då studierna påbörjades]"
+        ),
+        "expected tight list rendering:\n{output}"
+    );
+}
+
+#[test]
+fn test_replaced_heading_diffs_in_place() {
+    let old = "= Policy för insamling av persondata för andra hemsidor\n\nBrödtext.\n";
+    let new = "= Externa webbplatser\n\nBrödtext.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("= #diff-deleted[Policy för insamling av persondata för andra hemsidor]#diff-added[Externa webbplatser]"),
+        "expected the heading replaced in place:\n{output}"
+    );
+    assert!(!output.contains("\n= #diff-added["));
+}
+
+#[test]
 fn test_func_call_content_arg_diffs() {
     let old = "#foo(arg: [hello])\n";
     let new = "#foo(arg: [goodbye])\n";
@@ -437,17 +546,18 @@ fn test_func_call_scaffold_rename_does_not_pair() {
     let output = run_diff(old, new);
 
     // A renamed scaffold must not pair: the diff spans render only one
-    // scaffold, so pairing would silently drop the rename.
+    // scaffold, so pairing would silently drop the rename. The two calls
+    // render as separate deleted/added blocks on their own lines.
     assert!(
         !output
             .lines()
-            .any(|l| l.contains("#foo(a: [#diff") || l.contains("#bar(a: [#diff")),
+            .any(|l| l.contains("#foo") && l.contains("#bar")),
         "scaffold paired into a modified block:\n{output}"
     );
-    // Falls back to whole-block delete + add: deleted code is commented out,
-    // added code passes through bare.
-    assert!(output.contains("// #foo(a: [x])"));
-    assert!(output.contains("#bar(a: [x])"));
+    // Deleted content-arg code keeps its shape with interiors struck (not
+    // commented); added content-arg code passes through with interiors added.
+    assert!(output.contains("#foo(a: [#diff-deleted[x]])"));
+    assert!(output.contains("#bar(a: [#diff-added[x]])"));
 }
 
 #[test]
@@ -641,7 +751,7 @@ fn test_history_entry_edited_word_diffs_inside_brackets() {
 
     assert!(parses(&output), "output did not parse:\n{output}");
     assert!(
-        output.contains("change: [Tog bort kapitlet#diff-added[ om typdiff]]"),
+        output.contains("change: [Tog bort kapitlet #diff-added[om typdiff]]"),
         "expected word-level diff inside the edited entry:\n{output}"
     );
 }
@@ -697,7 +807,7 @@ fn test_history_entry_edited_and_added_in_same_call() {
 
     assert!(parses(&output), "output did not parse:\n{output}");
     assert!(
-        output.contains("change: [Tog bort kapitlet#diff-added[ om typdiff]]"),
+        output.contains("change: [Tog bort kapitlet #diff-added[om typdiff]]"),
         "edited entry should word-diff:\n{output}"
     );
     assert!(

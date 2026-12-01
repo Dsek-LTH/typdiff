@@ -120,6 +120,21 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
                 }
                 scaffold_matched = true;
             }
+            // Same-depth headings pair like func-call scaffolds: the `=`/`==`
+            // prefix is fixed structure and the title is exactly what should
+            // be diffed — a replaced heading merges in place instead of
+            // delete + add blocks.
+            if let (
+                Block::Heading {
+                    depth: old_depth, ..
+                },
+                Block::Heading {
+                    depth: new_depth, ..
+                },
+            ) = (old_b, new_b)
+            {
+                scaffold_matched |= old_depth == new_depth;
+            }
             let ratio = text_similarity(&old_text, &new_text);
             // Identical scaffolds make pairing safe regardless of how
             // dissimilar the contents are (e.g. "hello" vs "goodbye" scores
@@ -819,24 +834,51 @@ fn diff_group_interiors(old: &str, new: &str) -> Option<Vec<DiffSpan>> {
 /// Flatten spans into structural text: Equal spans pass through raw; real
 /// diff spans are rendered as `#diff-deleted[...]` / `#diff-added[...]`
 /// wrappers (with the deleted-side ref escaping), since the flatten step
-/// re-emits them as literal code.
+/// re-emits them as literal code. Whitespace renders outside the wrappers
+/// and adjacent diff wrappers glue, matching `render_spans`.
 fn spans_to_text(spans: &[DiffSpan]) -> String {
     let mut out = String::new();
-    for span in stabilize_spans(spans) {
+    let mut prev_was_diff = false;
+    let stabilized = stabilize_spans(spans);
+    for (idx, span) in stabilized.iter().enumerate() {
         if span.text.is_empty() {
             continue;
         }
         match span.tag {
-            SpanTag::Equal => out.push_str(&span.text),
-            SpanTag::Deleted => {
-                out.push_str("#diff-deleted[");
-                out.push_str(&escape_bracket_interior(&span.text, true));
-                out.push(']');
+            SpanTag::Equal => {
+                out.push_str(&span.text);
+                prev_was_diff = false;
             }
-            SpanTag::Inserted => {
-                out.push_str("#diff-added[");
-                out.push_str(&escape_bracket_interior(&span.text, false));
-                out.push(']');
+            SpanTag::Deleted | SpanTag::Inserted => {
+                let deleted = span.tag == SpanTag::Deleted;
+                let (lead, core, trail) = split_ws_edges(&span.text);
+                if core.is_empty() {
+                    if !out.ends_with(char::is_whitespace) {
+                        out.push_str(&span.text);
+                    }
+                    continue;
+                }
+                if !prev_was_diff && !out.ends_with(char::is_whitespace) {
+                    out.push_str(lead);
+                }
+                if !core.is_empty() {
+                    out.push_str(if deleted {
+                        "#diff-deleted["
+                    } else {
+                        "#diff-added["
+                    });
+                    out.push_str(&escape_bracket_interior(core, deleted));
+                    out.push(']');
+                    prev_was_diff = true;
+                }
+                if !stabilized.get(idx + 1).is_some_and(|next| {
+                    next.tag == SpanTag::Deleted || next.tag == SpanTag::Inserted
+                }) {
+                    out.push_str(trail);
+                    if !trail.is_empty() {
+                        prev_was_diff = false;
+                    }
+                }
             }
         }
     }
@@ -1132,10 +1174,25 @@ pub(crate) fn diff_term_description(old_desc: &str, new_desc: &str) -> Vec<DiffS
 ///
 /// This gives word-level granularity for Latin text while allowing
 /// character-level precision for CJK text (which has no whitespace boundaries).
-fn tokenize_mixed(s: &str) -> Vec<&str> {
+pub(crate) fn tokenize_mixed(s: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     tokenize_mixed_inner(s, &mut tokens);
     tokens
+}
+
+/// True when a token is structural (stays bare in Added/Deleted rendering):
+/// func/code calls, bracket tokens, equations, refs, labels, escapes.
+pub(crate) fn is_structural_token(tok: &str) -> bool {
+    matches!(tok.chars().next(), Some('#' | '$' | '@' | '<' | '\\')) || tok == "[" || tok == "]"
+}
+
+/// Split text into `(leading whitespace, core, trailing whitespace)`.
+pub(crate) fn split_ws_edges(text: &str) -> (&str, &str, &str) {
+    (
+        &text[..text.len() - text.trim_start().len()],
+        text.trim(),
+        &text[text.trim_end().len()..],
+    )
 }
 
 fn tokenize_mixed_inner<'a>(s: &'a str, tokens: &mut Vec<&'a str>) {
@@ -1218,12 +1275,14 @@ fn tokenize_mixed_inner<'a>(s: &'a str, tokens: &mut Vec<&'a str>) {
             }
             tokens.push(&s[start..i]);
         } else if c == '@' {
-            // Typst reference: @label (alphanumeric, hyphens, underscores, colons, periods)
+            // Typst reference: @label (alphanumeric, hyphens, underscores,
+            // colons — matching typst_syntax's Ref node; a trailing `.` is a
+            // sentence period, verified against typst_syntax).
             let start = i;
             i += 1; // skip '@'
             while i < s.len() {
                 let next = s[i..].chars().next().unwrap();
-                if next.is_ascii_alphanumeric() || matches!(next, '-' | '_' | ':' | '.') {
+                if next.is_ascii_alphanumeric() || matches!(next, '-' | '_' | ':') {
                     i += next.len_utf8();
                 } else {
                     break;
@@ -1238,17 +1297,30 @@ fn tokenize_mixed_inner<'a>(s: &'a str, tokens: &mut Vec<&'a str>) {
                 i += c_len;
             }
             tokens.push(&s[start..i]);
-        } else if c.is_ascii_alphanumeric() {
-            let start = i;
-            i += c_len;
-            while i < s.len() {
-                let next = s[i..].chars().next().unwrap();
-                if !next.is_ascii_alphanumeric() {
+        } else if c.is_alphanumeric() && !is_ideographic(c) {
+            let mut end = i + c_len;
+            while end < s.len() {
+                let next = s[end..].chars().next().unwrap();
+                if !next.is_alphanumeric() || is_ideographic(next) {
                     break;
                 }
-                i += next.len_utf8();
+                end += next.len_utf8();
             }
-            tokens.push(&s[start..i]);
+            // Leading whitespace attaches to the word that follows it
+            // (git-style word diff): standalone space tokens would anchor the
+            // diff between rewritten runs and prevent run coalescing, and
+            // trailing attachment would make a sentence-final word unequal to
+            // its own continuation ("kapitlet" vs "kapitlet ").
+            let mut start = i;
+            while let Some(last) = tokens.last() {
+                if !last.chars().all(char::is_whitespace) {
+                    break;
+                }
+                start -= last.len();
+                tokens.pop();
+            }
+            tokens.push(&s[start..end]);
+            i = end;
         } else {
             tokens.push(&s[i..i + c_len]);
             i += c_len;
@@ -1320,11 +1392,183 @@ fn find_closing_dollar(s: &str) -> Option<usize> {
     None
 }
 
+/// Sentence-pair similarity above which a replaced sentence word-diffs
+/// instead of rendering whole. Measured from the user's hand-written ideal
+/// diff (d.typ): its whole-wrapped sentence pairs score ≤ 0.66 and its
+/// word-diffed pairs ≥ 0.76 — 0.7 sits in the gap. (The block level keeps
+/// its own, more permissive threshold.)
+const SENTENCE_SIMILARITY_THRESHOLD: f32 = 0.7;
+
+/// Abbreviations whose trailing period is not a sentence boundary (checked
+/// against the sentence text accumulated so far). Deliberately short — a
+/// miss only degrades that region to word-level granularity.
+const ABBREVIATIONS: [&str; 7] = ["t.ex.", "bl.a.", "d.v.s.", "m.m.", "o.s.v.", "osv.", "etc."];
+
+/// Group a token stream into sentences: a standalone `.`/`!`/`?` token ends
+/// a sentence when the next token starts with whitespace (the tokenizer
+/// attaches whitespace to the following word) AND the token is outside any
+/// bracket group — a boundary inside `[...]`/`(...)` would wrap an
+/// unbalanced construct (e.g. a multi-line `#footnote[` whose `]` comes
+/// sentences later) into whole-sentence diff spans. The last token closes
+/// the final sentence. Sentence texts are contiguous slices that
+/// concatenate back to `s` verbatim. Abbreviations ("t.ex.") do not split.
+fn partition_sentences<'a>(s: &'a str, tokens: &[&'a str]) -> Vec<&'a str> {
+    let mut sentences = Vec::new();
+    let mut offset = 0;
+    let mut sent_start = 0;
+    let mut depth: i32 = 0;
+    for (idx, tok) in tokens.iter().enumerate() {
+        offset += tok.len();
+        match *tok {
+            "[" | "(" => depth += 1,
+            "]" | ")" => depth -= 1,
+            _ => {}
+        }
+        let ends_sentence = depth <= 0
+            && matches!(*tok, "." | "!" | "?")
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|next| next.starts_with(char::is_whitespace))
+            && !ABBREVIATIONS
+                .iter()
+                .any(|a| s[sent_start..offset].ends_with(a));
+        if ends_sentence || idx + 1 == tokens.len() {
+            sentences.push(&s[sent_start..offset]);
+            sent_start = offset;
+        }
+    }
+    sentences
+}
+
 /// Perform mixed-granularity diff and return coalesced spans.
 ///
-/// Uses a custom tokenizer that splits CJK characters individually while
-/// keeping ASCII words intact, then diffs at the token level.
+/// Sentences are the diff unit: unchanged sentences pass through, similar
+/// sentence pairs word-diff (token level), and dissimilar or unpaired
+/// sentences render whole — a rewritten sentence must not interleave
+/// fragments around the few words it shares with its replacement.
 fn word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan> {
+    let old_tokens = tokenize_mixed(old_text);
+    let new_tokens = tokenize_mixed(new_text);
+    let old_sentences = partition_sentences(old_text, &old_tokens);
+    let new_sentences = partition_sentences(new_text, &new_tokens);
+
+    let diff = TextDiff::configure().diff_slices(&old_sentences, &new_sentences);
+
+    let mut raw_spans: Vec<DiffSpan> = Vec::new();
+    let ops = diff.ops();
+    let mut i = 0;
+    while i < ops.len() {
+        match ops[i] {
+            DiffOp::Equal { old_index, len, .. } => {
+                raw_spans.push(eq_span(&old_sentences[old_index..old_index + len].concat()));
+                i += 1;
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                // A Replace may surface as adjacent Delete + Insert ops.
+                if let Some(DiffOp::Insert {
+                    new_index, new_len, ..
+                }) = ops.get(i + 1).copied()
+                {
+                    sentence_replace(
+                        &mut raw_spans,
+                        &old_sentences[old_index..old_index + old_len],
+                        &new_sentences[new_index..new_index + new_len],
+                    );
+                    i += 2;
+                } else {
+                    for s in &old_sentences[old_index..old_index + old_len] {
+                        raw_spans.push(DiffSpan {
+                            tag: SpanTag::Deleted,
+                            text: (*s).into(),
+                        });
+                    }
+                    i += 1;
+                }
+            }
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                for s in &new_sentences[new_index..new_index + new_len] {
+                    raw_spans.push(DiffSpan {
+                        tag: SpanTag::Inserted,
+                        text: (*s).into(),
+                    });
+                }
+                i += 1;
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                sentence_replace(
+                    &mut raw_spans,
+                    &old_sentences[old_index..old_index + old_len],
+                    &new_sentences[new_index..new_index + new_len],
+                );
+                i += 1;
+            }
+        }
+    }
+
+    coalesce_spans(rediff_func_call_pairs(raw_spans))
+}
+
+/// Spans for a Replace run of sentences: similar pairs word-diff; the
+/// dissimilar ones group into runs — all grouped old sentences first, then
+/// all grouped new sentences (coalescing renders each run as one wrapper),
+/// matching the hand-written ideal's -/-/+/+ shape instead of alternating
+/// -/+/-/+ per position.
+fn sentence_replace(spans: &mut Vec<DiffSpan>, old: &[&str], new: &[&str]) {
+    let paired = old.len().min(new.len());
+    let mut pending_del: Vec<&str> = Vec::new();
+    let mut pending_ins: Vec<&str> = Vec::new();
+    let flush_pending =
+        |spans: &mut Vec<DiffSpan>, pending_del: &mut Vec<&str>, pending_ins: &mut Vec<&str>| {
+            for s in pending_del.drain(..) {
+                spans.push(DiffSpan {
+                    tag: SpanTag::Deleted,
+                    text: s.into(),
+                });
+            }
+            for s in pending_ins.drain(..) {
+                spans.push(DiffSpan {
+                    tag: SpanTag::Inserted,
+                    text: s.into(),
+                });
+            }
+        };
+    for k in 0..paired {
+        if text_similarity(old[k], new[k]) >= SENTENCE_SIMILARITY_THRESHOLD {
+            flush_pending(spans, &mut pending_del, &mut pending_ins);
+            spans.extend(token_diff_spans(old[k], new[k]));
+        } else {
+            pending_del.push(old[k]);
+            pending_ins.push(new[k]);
+        }
+    }
+    flush_pending(spans, &mut pending_del, &mut pending_ins);
+    for s in &old[paired..] {
+        spans.push(DiffSpan {
+            tag: SpanTag::Deleted,
+            text: (*s).into(),
+        });
+    }
+    for s in &new[paired..] {
+        spans.push(DiffSpan {
+            tag: SpanTag::Inserted,
+            text: (*s).into(),
+        });
+    }
+}
+
+/// Token-level diff (the former `word_diff` body): tokenize, diff token
+/// sequences, re-diff paired atomic func-call tokens, coalesce. Used for
+/// sentence pairs above the similarity threshold.
+fn token_diff_spans(old_text: &str, new_text: &str) -> Vec<DiffSpan> {
     let old_tokens = tokenize_mixed(old_text);
     let new_tokens = tokenize_mixed(new_text);
 
@@ -1343,6 +1587,17 @@ fn word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan> {
         .collect();
 
     coalesce_spans(rediff_func_call_pairs(raw_spans))
+}
+
+/// True for CJK ideographs and related unified-ideograph code points: these
+/// become individual tokens (no whitespace boundaries to diff against), while
+/// other alphabets — Latin with diacritics included — form word tokens.
+fn is_ideographic(c: char) -> bool {
+    matches!(c as u32,
+        0x2E80..=0x9FFF   // CJK radicals through unified ideographs
+        | 0xF900..=0xFAFF // CJK compatibility ideographs
+        | 0x20000..=0x3FFFF // extensions B and beyond
+    )
 }
 
 /// True when the token is an atomic func call as emitted by `tokenize_mixed`:
@@ -1726,8 +1981,7 @@ mod tests {
         assert_eq!(
             tokens,
             vec![
-                "here", " ", "#outer", "[", "a", " ", "#inner", "[", "b", "]", " ", "c", "]", " ",
-                "tail",
+                "here", " ", "#outer", "[", "a", " ", "#inner", "[", "b", "]", " c", "]", " tail",
             ]
         );
     }
@@ -1765,14 +2019,15 @@ mod tests {
 
     #[test]
     fn test_tokenize_inline_equation_is_atomic() {
+        // Words carry their leading whitespace; atomic tokens do not.
         let tokens = tokenize_mixed("is $t = 12.4 \"hour\"$ for");
-        assert_eq!(tokens, vec!["is", " ", "$t = 12.4 \"hour\"$", " ", "for"]);
+        assert_eq!(tokens, vec!["is", " ", "$t = 12.4 \"hour\"$", " for"]);
     }
 
     #[test]
     fn test_tokenize_escaped_dollar_in_markup_is_not_an_equation() {
         let tokens = tokenize_mixed("\\$5 and $x$");
-        assert_eq!(tokens, vec!["\\$", "5", " ", "and", " ", "$x$"]);
+        assert_eq!(tokens, vec!["\\$", "5", " and", " ", "$x$"]);
     }
 
     #[test]
@@ -1784,13 +2039,13 @@ mod tests {
     #[test]
     fn test_tokenize_quoted_dollar_inside_equation() {
         let tokens = tokenize_mixed("Text $\"a $ b\"$ end");
-        assert_eq!(tokens, vec!["Text", " ", "$\"a $ b\"$", " ", "end"]);
+        assert_eq!(tokens, vec!["Text", " ", "$\"a $ b\"$", " end"]);
     }
 
     #[test]
     fn test_tokenize_unclosed_dollar_is_single_token() {
         let tokens = tokenize_mixed("Use `$HOME` now");
-        assert_eq!(tokens, vec!["Use", " ", "`", "$", "HOME", "`", " ", "now"]);
+        assert_eq!(tokens, vec!["Use", " ", "`", "$", "HOME", "`", " now"]);
     }
 
     #[test]
@@ -1819,6 +2074,71 @@ mod tests {
         // Mixed CJK and ASCII: ASCII words stay grouped, CJK splits per character.
         let tokens = tokenize_mixed("HTTP通信の実装");
         assert_eq!(tokens, vec!["HTTP", "通", "信", "の", "実", "装"],);
+    }
+
+    #[test]
+    fn test_tokenizer_unicode_words() {
+        // Latin letters with diacritics are word characters, not boundaries.
+        assert_eq!(tokenize_mixed("tillgängliggörs"), vec!["tillgängliggörs"]);
+        // CJK stays char-level.
+        assert_eq!(tokenize_mixed("吾輩は猫").len(), 4);
+    }
+
+    #[test]
+    fn test_tokenizer_whitespace_attaches_to_words() {
+        // Leading whitespace belongs to the word that follows it: no
+        // standalone space tokens to anchor the diff between rewritten runs.
+        assert_eq!(
+            tokenize_mixed("de lagras ska tydliggöras."),
+            vec!["de", " lagras", " ska", " tydliggöras", "."]
+        );
+    }
+
+    #[test]
+    fn test_partition_sentences_no_split_inside_string() {
+        // A period inside a string literal (an URL, a mailto) is not a
+        // sentence boundary — strings are atomic tokens.
+        let s = "Kontakta styrelsen via #link(\"mailto:styrelsen@dsek.se\") vid frågor. Slut.";
+        let sents = partition_sentences(s, &tokenize_mixed(s));
+        assert_eq!(sents.len(), 2);
+        assert_eq!(sents.concat(), s);
+    }
+
+    #[test]
+    fn test_partition_sentences_never_splits_bracket_group() {
+        // The sentence boundary inside a #footnote[...] interior must not
+        // split the bracket group: the whole construct is one sentence.
+        let s = "Memo for editors#footnote[\nEarlier notes. More text here.\n]. Closing text.";
+        let sents = partition_sentences(s, &tokenize_mixed(s));
+        assert!(sents.len() >= 2);
+        // The bracket construct is never cut: every sentence's brackets balance.
+        assert!(sents.iter().all(|s| crate::diff::bracket_balance(s) == 0) || sents.len() == 1);
+        assert_eq!(sents.concat(), s);
+    }
+
+    #[test]
+    fn test_partition_sentences_unbalanced_degrades() {
+        // Unbalanced brackets: the split degrades (depth <= 0 guard) but
+        // reconstruction stays verbatim.
+        let s = "Text [unclosed sentence. More";
+        let sents = partition_sentences(s, &tokenize_mixed(s));
+        assert_eq!(sents.concat(), s);
+    }
+
+    #[test]
+    fn test_partition_sentences_verbatim() {
+        let s = "Första meningen här. Andra meningen; med semikolon. Tredje! Fjärde?";
+        let sents = partition_sentences(s, &tokenize_mixed(s));
+        assert_eq!(sents.concat(), s);
+        assert!(sents.len() >= 3);
+    }
+
+    #[test]
+    fn test_partition_sentences_abbreviations_do_not_split() {
+        let s = "Görs t.ex. vid möten. Slut.";
+        let sents = partition_sentences(s, &tokenize_mixed(s));
+        assert_eq!(sents.len(), 2, "t.ex. must not split: {sents:?}");
+        assert_eq!(sents.concat(), s);
     }
 
     #[test]
