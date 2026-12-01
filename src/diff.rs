@@ -180,7 +180,7 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
                         tag: SpanTag::Equal,
                         text: ": ".into(),
                     });
-                    spans.extend(word_diff(old_desc, new_desc));
+                    spans.extend(diff_term_description(old_desc, new_desc));
                     coalesce_spans(spans)
                 }
                 // For list items starting with the resolution-clause word
@@ -909,6 +909,214 @@ fn eq_span(text: &str) -> DiffSpan {
         tag: SpanTag::Equal,
         text: text.to_string(),
     }
+}
+
+/// The fixed prefix of a nested list-item line inside a term-item description:
+/// leading whitespace, the list marker (`-`, `+`, `/`, or `1.`-style enum),
+/// the whitespace after it, and — for dsek resolution clauses — the standalone
+/// word `att` plus its trailing whitespace. Returns `(prefix, rest)`, or
+/// `None` for lines that do not start a list item.
+pub(crate) fn nested_item_prefix(s: &str) -> Option<(&str, &str)> {
+    let after_indent = s.trim_start();
+    let indent = &s[..s.len() - after_indent.len()];
+    let marker_len = if after_indent.starts_with(['-', '+', '/']) {
+        1
+    } else {
+        let digits = after_indent
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if digits > 0 && after_indent[digits..].starts_with(['.', ')']) {
+            digits + 1
+        } else {
+            return None;
+        }
+    };
+    let after_marker = &after_indent[marker_len..];
+    // Typst requires whitespace (or line end) after the marker.
+    if !after_marker.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let ws_len: usize = after_marker
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .map(|c| c.len_utf8())
+        .sum();
+    let after_ws = &after_marker[ws_len..];
+    // The dsek resolution-clause word stays outside the wrapper, like the
+    // marker itself (mirrors the standalone ListItem treatment).
+    if let Some(att) = resolution_clause_prefix(after_ws) {
+        Some((
+            &s[..indent.len() + marker_len + ws_len + att.len()],
+            &after_ws[att.len()..],
+        ))
+    } else {
+        Some((&s[..indent.len() + marker_len + ws_len], after_ws))
+    }
+}
+
+/// Split a term-item description into segments: every nested list-item line
+/// starts a new segment; other (continuation) lines are appended to the
+/// current segment. Concatenating the segments reconstructs the description
+/// verbatim.
+pub(crate) fn split_description_segments(desc: &str) -> Vec<&str> {
+    let mut segs: Vec<&str> = Vec::new();
+    let mut seg_start = 0;
+    let mut offset = 0;
+    for line in desc.split_inclusive('\n') {
+        if nested_item_prefix(line).is_some() {
+            if offset > seg_start {
+                segs.push(&desc[seg_start..offset]);
+            }
+            seg_start = offset;
+        }
+        offset += line.len();
+    }
+    if seg_start < desc.len() {
+        segs.push(&desc[seg_start..]);
+    }
+    segs
+}
+
+/// Spans for a single added/removed description segment: a nested list item
+/// keeps its prefix (indent, marker, `att` clause) as Equal scaffold and wraps
+/// only the item body; a plain text segment wraps whole.
+fn item_segment_spans(seg: &str, tag: SpanTag) -> Vec<DiffSpan> {
+    match nested_item_prefix(seg) {
+        Some((prefix, rest)) => {
+            let mut spans = vec![eq_span(prefix)];
+            let body = rest.strip_suffix('\n').unwrap_or(rest);
+            if !body.is_empty() {
+                spans.push(DiffSpan {
+                    tag,
+                    text: body.into(),
+                });
+            }
+            if body.len() != rest.len() {
+                spans.push(eq_span("\n"));
+            }
+            spans
+        }
+        None => vec![DiffSpan {
+            tag,
+            text: seg.into(),
+        }],
+    }
+}
+
+/// Spans for a Replace run of description segments: zip old and new pairwise.
+/// Two list items with an identical prefix keep the prefix Equal and word-diff
+/// the bodies; anything else falls back to a plain word diff of the segments.
+fn replace_description_segments(spans: &mut Vec<DiffSpan>, old_segs: &[&str], new_segs: &[&str]) {
+    let paired = old_segs.len().min(new_segs.len());
+    for k in 0..paired {
+        let (o, n) = (&old_segs[k], &new_segs[k]);
+        match (nested_item_prefix(o), nested_item_prefix(n)) {
+            (Some((old_prefix, _)), Some((new_prefix, _))) if old_prefix == new_prefix => {
+                spans.push(eq_span(old_prefix));
+                let old_rest = &o[old_prefix.len()..];
+                let new_rest = &n[new_prefix.len()..];
+                // The segment's trailing newline is a separator, not content:
+                // one side may lack it (last item). Diff the bodies without
+                // it and follow the new side's newline as Equal scaffold.
+                let old_body = old_rest.strip_suffix('\n').unwrap_or(old_rest);
+                let (new_body, new_had_nl) = match new_rest.strip_suffix('\n') {
+                    Some(b) => (b, true),
+                    None => (new_rest, false),
+                };
+                spans.extend(word_diff(old_body, new_body));
+                // Keep the separator if either side had it: a removed item
+                // after this one still needs to start on its own line.
+                if new_had_nl || old_body.len() != old_rest.len() {
+                    spans.push(eq_span("\n"));
+                }
+            }
+            _ => spans.extend(word_diff(o, n)),
+        }
+    }
+    for seg in &old_segs[paired..] {
+        spans.extend(item_segment_spans(seg, SpanTag::Deleted));
+    }
+    for seg in &new_segs[paired..] {
+        spans.extend(item_segment_spans(seg, SpanTag::Inserted));
+    }
+}
+
+/// Diff the descriptions of a paired term item at the nested-list-item level.
+///
+/// typst_syntax nests list items inside a term item's description markup, so
+/// plain word-diffing lumps added/removed items into one big wrapper, `- att`
+/// clauses included. Instead the description is split into segments (each
+/// nested list-item line starts a segment) and the segments diff as units:
+/// unchanged segments verbatim, added/removed items keep their fixed prefix
+/// bare and wrap only the item body, replaced items word-diff pairwise after
+/// their prefixes. Descriptions without nested items take the plain
+/// word_diff path.
+pub(crate) fn diff_term_description(old_desc: &str, new_desc: &str) -> Vec<DiffSpan> {
+    let old_segs = split_description_segments(old_desc);
+    let new_segs = split_description_segments(new_desc);
+    let has_items = old_segs
+        .iter()
+        .chain(new_segs.iter())
+        .any(|s| nested_item_prefix(s).is_some());
+    if !has_items {
+        return word_diff(old_desc, new_desc);
+    }
+
+    let diff = TextDiff::configure().diff_slices(&old_segs, &new_segs);
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < diff.ops().len() {
+        match diff.ops()[i] {
+            DiffOp::Equal { old_index, len, .. } => {
+                spans.push(eq_span(&old_segs[old_index..old_index + len].concat()));
+                i += 1;
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                // A Replace may surface as adjacent Delete + Insert ops.
+                if let Some(DiffOp::Insert {
+                    new_index, new_len, ..
+                }) = diff.ops().get(i + 1).copied()
+                {
+                    replace_description_segments(
+                        &mut spans,
+                        &old_segs[old_index..old_index + old_len],
+                        &new_segs[new_index..new_index + new_len],
+                    );
+                    i += 2;
+                } else {
+                    for seg in &old_segs[old_index..old_index + old_len] {
+                        spans.extend(item_segment_spans(seg, SpanTag::Deleted));
+                    }
+                    i += 1;
+                }
+            }
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                for seg in &new_segs[new_index..new_index + new_len] {
+                    spans.extend(item_segment_spans(seg, SpanTag::Inserted));
+                }
+                i += 1;
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                replace_description_segments(
+                    &mut spans,
+                    &old_segs[old_index..old_index + old_len],
+                    &new_segs[new_index..new_index + new_len],
+                );
+                i += 1;
+            }
+        }
+    }
+    spans
 }
 
 /// Tokenize text for diffing: ASCII alphanumeric runs form word tokens,

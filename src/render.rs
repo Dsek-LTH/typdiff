@@ -152,13 +152,7 @@ fn render_added_or_deleted(block: &Block, tag: DiffTag, out: &mut String) {
             out.push_str("/ ");
             write!(out, "#{}[{}]", func, escape_content(term, escape_refs)).unwrap();
             out.push_str(": ");
-            write!(
-                out,
-                "#{}[{}]",
-                func,
-                escape_content(description, escape_refs)
-            )
-            .unwrap();
+            render_term_description(description, func, escape_refs, out);
         }
         // Raw blocks and equations are content-mode; they can be wrapped.
         Block::RawBlock { content } | Block::Equation { content, .. } => {
@@ -182,6 +176,44 @@ fn render_added_or_deleted(block: &Block, tag: DiffTag, out: &mut String) {
             }
         }
         Block::Parbreak => {} // paragraph breaks have no visual content to mark
+    }
+}
+
+/// Render a term-item description, keeping nested list-item structure outside
+/// the wrappers: typst_syntax nests list items inside the description markup,
+/// so each nested item's prefix (indent, marker, dsek `att` clause) is emitted
+/// bare and only the item body is wrapped.
+fn render_term_description(description: &str, func: &str, escape_refs: bool, out: &mut String) {
+    let segs = crate::diff::split_description_segments(description);
+    let has_items = segs
+        .iter()
+        .any(|s| crate::diff::nested_item_prefix(s).is_some());
+    if !has_items {
+        write!(
+            out,
+            "#{}[{}]",
+            func,
+            escape_content(description, escape_refs)
+        )
+        .unwrap();
+        return;
+    }
+    for seg in segs {
+        match crate::diff::nested_item_prefix(seg) {
+            Some((prefix, rest)) => {
+                out.push_str(prefix);
+                let body = rest.strip_suffix('\n').unwrap_or(rest);
+                if !body.is_empty() {
+                    write!(out, "#{}[{}]", func, escape_content(body, escape_refs)).unwrap();
+                }
+                if body.len() != rest.len() {
+                    out.push('\n');
+                }
+            }
+            None => {
+                write!(out, "#{}[{}]", func, escape_content(seg, escape_refs)).unwrap();
+            }
+        }
     }
 }
 

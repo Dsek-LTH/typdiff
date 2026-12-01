@@ -294,6 +294,89 @@ fn test_term_item_added_parses() {
 }
 
 #[test]
+fn test_nested_att_items_added_diff_individually() {
+    // A term item whose description contains nested list items (typst_syntax
+    // nests them inside the description markup): each added item must be
+    // wrapped on its own, with the `- att` resolution clause outside the
+    // wrapper — not both items inside one big wrapper.
+    let old = concat!(
+        "/ Åligganden:\n",
+        "  Det åligger TappaD\n",
+        "  - att ansvara för underhåll och kunskapsbevaring av sektionens tappsystem.\n",
+    );
+    let new = concat!(
+        "/ Åligganden:\n",
+        "  Det åligger TappaD\n",
+        "  - att ansvara för underhåll och kunskapsbevaring av sektionens tappsystem.\n",
+        "  - att hjälpa Pubmästaren i dennes arbete, samt\n",
+        "  - att överta pubmästarens funktion i dennes frånvaro\n",
+    );
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("  - att #diff-added[hjälpa Pubmästaren i dennes arbete, samt]")
+            && output
+                .contains("  - att #diff-added[överta pubmästarens funktion i dennes frånvaro]"),
+        "expected individually wrapped att items:\n{output}"
+    );
+    assert!(
+        !output.contains("#diff-added[\n"),
+        "nested items must not be lumped into one wrapper:\n{output}"
+    );
+    // The unchanged nested item stays bare.
+    assert!(output.contains("  - att ansvara för underhåll"));
+}
+
+#[test]
+fn test_term_item_with_nested_items_added_wraps_bodies() {
+    // A fully added term item whose description nests list items: each item's
+    // marker and `att` clause stay bare; only the bodies are wrapped.
+    let old = "";
+    let new = "/ Åligganden:\n  Det åligger TappaD\n  - att ansvara för tappsystemet.\n  - att städa puben.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(output.contains("/ #diff-added[Åligganden]:"));
+    assert!(output.contains("- att #diff-added[ansvara för tappsystemet.]"));
+    assert!(output.contains("- att #diff-added[städa puben.]"));
+}
+
+#[test]
+fn test_nested_att_item_edited_diffs_body() {
+    // Editing one nested item word-diffs the item body; the marker and the
+    // `att` clause stay outside the wrapper.
+    let old = "/ Åligganden:\n  Det åligger TappaD\n  - att ansvara för tappsystemet.\n  - att städa puben.\n";
+    let new = "/ Åligganden:\n  Det åligger TappaD\n  - att ansvara för tappsystemet och kassaskåpet.\n  - att städa puben.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("- att ansvara för tappsystemet#diff-added[ och kassaskåpet]."),
+        "expected word-level diff inside the edited nested item:\n{output}"
+    );
+    // The unchanged sibling stays bare.
+    assert!(output.contains("- att städa puben."));
+    assert!(!output.contains("#diff-deleted[- att") && !output.contains("#diff-added[- att"));
+}
+
+#[test]
+fn test_nested_att_item_removed_wraps_body() {
+    // A removed nested item renders as a struck item, with the marker and the
+    // `att` clause bare.
+    let old = "/ Åligganden:\n  Det åligger TappaD\n  - att ansvara för tappsystemet.\n  - att städa puben.\n";
+    let new = "/ Åligganden:\n  Det åligger TappaD\n  - att ansvara för tappsystemet.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("- att #diff-deleted[städa puben.]"),
+        "expected the removed nested item to render struck:\n{output}"
+    );
+    assert!(output.contains("- att ansvara för tappsystemet."));
+}
+
+#[test]
 fn test_term_item_deleted_parses() {
     let old = "/ term: desc\n";
     let new = "";
