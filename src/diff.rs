@@ -109,7 +109,14 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
                     continue;
                 };
                 if old_segs.scaffold != new_segs.scaffold {
-                    continue;
+                    // Scaffolds differ: the pair may still be handled by the
+                    // structural group differ (e.g. a dsek history entry was
+                    // added inside a grouped argument). If not, the pair is
+                    // skipped and the block falls back to delete + add — the
+                    // rename-protection the gate exists for.
+                    if diff_code_fragments(old_content, new_content).is_none() {
+                        continue;
+                    }
                 }
                 scaffold_matched = true;
             }
@@ -218,6 +225,7 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
                         content: new_content,
                     },
                 ) => build_func_call_spans(old_content, new_content)
+                    .or_else(|| diff_code_fragments(old_content, new_content))
                     .unwrap_or_else(|| word_diff(&old_text, &new_text)),
                 _ => word_diff(&old_text, &new_text),
             };
@@ -241,10 +249,6 @@ fn process_replace(old_range: &[Block], new_range: &[Block], results: &mut Vec<D
 fn build_func_call_spans(old_content: &str, new_content: &str) -> Option<Vec<DiffSpan>> {
     let old_segs = decompose_func_call(old_content)?;
     let new_segs = decompose_func_call(new_content)?;
-    debug_assert_eq!(
-        old_segs.scaffold, new_segs.scaffold,
-        "func-call pairing requires identical scaffolds"
-    );
     if old_segs.scaffold != new_segs.scaffold {
         return None;
     }
@@ -267,6 +271,644 @@ fn build_func_call_spans(old_content: &str, new_content: &str) -> Option<Vec<Dif
         text: old_segs.scaffold.last().unwrap().clone(),
     });
     Some(coalesce_spans(spans))
+}
+
+/// One top-level piece of a code fragment: plain text or a `( ... )` group.
+#[derive(Debug, PartialEq)]
+enum CodeFrag<'a> {
+    Text(&'a str),
+    Group(&'a str),
+}
+
+/// Split a code fragment into plain-text chunks and its top-level paren
+/// groups (strings and comments are skipped; unclosed groups make this
+/// return `None`). Bracket groups `[...]` count as plain text here — they
+/// are handled by the leaf differ.
+fn scan_code_fragments(s: &str) -> Option<Vec<CodeFrag<'_>>> {
+    let mut frags = Vec::new();
+    let mut text_start = 0;
+    let mut i = 0;
+
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        match c {
+            '"' => {
+                i += 1;
+                while i < s.len() {
+                    let sc = s[i..].chars().next().unwrap();
+                    i += sc.len_utf8();
+                    if sc == '\\' {
+                        if let Some(ec) = s[i..].chars().next() {
+                            i += ec.len_utf8();
+                        }
+                    } else if sc == '"' {
+                        break;
+                    }
+                }
+            }
+            '/' if s[i + 1..].starts_with("//") || s[i + 1..].starts_with("/*") => {
+                let rest = &s[i + 1..];
+                i = if rest.starts_with("//") {
+                    i + 1 + rest.find('\n').map_or(rest.len(), |p| p + 1)
+                } else {
+                    i + 1 + rest.find("*/").map_or(rest.len(), |p| p + 2)
+                };
+            }
+            '(' => {
+                if text_start < i {
+                    frags.push(CodeFrag::Text(&s[text_start..i]));
+                }
+                let end = skip_balanced_checked(s, i, '(', ')')?;
+                frags.push(CodeFrag::Group(&s[i..end]));
+                i = end;
+                text_start = i;
+            }
+            _ => i += c.len_utf8(),
+        }
+    }
+    if text_start < s.len() {
+        frags.push(CodeFrag::Text(&s[text_start..]));
+    }
+    Some(frags)
+}
+
+/// One top-level comma-separated item of a paren-group interior: its leading
+/// whitespace (indentation) and its content, with separators stripped.
+#[derive(Debug, PartialEq)]
+struct CodeItem<'a> {
+    leading_ws: &'a str,
+    content: &'a str,
+}
+
+/// Split a paren-group interior on its top-level commas into items plus the
+/// trailing whitespace after the last comma (or the whole interior when
+/// there are no items). Strings, comments, and nested paren groups do not
+/// split.
+fn split_top_level_commas(s: &str) -> (Vec<CodeItem<'_>>, &str) {
+    let mut comma_positions = Vec::new();
+    let mut depth: usize = 0;
+    let mut i = 0;
+
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        match c {
+            '"' => {
+                i += 1;
+                while i < s.len() {
+                    let sc = s[i..].chars().next().unwrap();
+                    i += sc.len_utf8();
+                    if sc == '\\' {
+                        if let Some(ec) = s[i..].chars().next() {
+                            i += ec.len_utf8();
+                        }
+                    } else if sc == '"' {
+                        break;
+                    }
+                }
+            }
+            '/' if s[i + 1..].starts_with("//") || s[i + 1..].starts_with("/*") => {
+                let rest = &s[i + 1..];
+                i = if rest.starts_with("//") {
+                    i + 1 + rest.find('\n').map_or(rest.len(), |p| p + 1)
+                } else {
+                    i + 1 + rest.find("*/").map_or(rest.len(), |p| p + 2)
+                };
+            }
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            ',' if depth == 0 => {
+                comma_positions.push(i);
+                i += 1;
+            }
+            _ => i += c.len_utf8(),
+        }
+    }
+
+    let mut bounds: Vec<&str> = Vec::with_capacity(comma_positions.len() + 1);
+    let mut start = 0;
+    for &p in &comma_positions {
+        bounds.push(&s[start..p]);
+        start = p + 1;
+    }
+    bounds.push(&s[start..]);
+
+    let mut items = Vec::new();
+    let mut tail = "";
+    let last_idx = bounds.len().saturating_sub(1);
+    for (idx, segment) in bounds.iter().enumerate() {
+        let trimmed_start = segment.trim_start();
+        let content = trimmed_start.trim_end();
+        if content.is_empty() && idx == last_idx {
+            // Whitespace-only final segment: tail, not an item.
+            tail = segment;
+            break;
+        }
+        items.push(CodeItem {
+            leading_ws: &segment[..segment.len() - trimmed_start.len()],
+            content,
+        });
+        if idx == last_idx {
+            // The item consumed the segment's content; only its trailing
+            // whitespace is tail.
+            tail = &trimmed_start[content.len()..];
+        }
+    }
+    (items, tail)
+}
+
+/// Wrap the content brackets of an added or deleted code item for highlight:
+/// `[x]` becomes `[#diff-added[x]]` (or `#diff-deleted`). The output is
+/// structural text (never inside a diff wrapper), so brackets at any paren
+/// depth can be wrapped — the code keeps executing and the entry still
+/// renders as a real row. Brackets inside strings or comments are left
+/// alone. Deleted interiors escape refs, like other deleted content.
+fn wrap_bracket_interiors(s: &str, func: &str, escape_refs: bool) -> String {
+    let mut out = String::with_capacity(s.len() + 32);
+    let mut i = 0;
+
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        match c {
+            '"' => {
+                out.push(c);
+                i += 1;
+                while i < s.len() {
+                    let sc = s[i..].chars().next().unwrap();
+                    out.push(sc);
+                    i += sc.len_utf8();
+                    if sc == '\\' {
+                        if let Some(ec) = s[i..].chars().next() {
+                            out.push(ec);
+                            i += ec.len_utf8();
+                        }
+                    } else if sc == '"' {
+                        break;
+                    }
+                }
+            }
+            '/' if s[i + 1..].starts_with("//") || s[i + 1..].starts_with("/*") => {
+                let rest = &s[i + 1..];
+                let end = if rest.starts_with("//") {
+                    i + 1 + rest.find('\n').map_or(rest.len(), |p| p + 1)
+                } else {
+                    i + 1 + rest.find("*/").map_or(rest.len(), |p| p + 2)
+                };
+                out.push_str(&s[i..end]);
+                i = end;
+            }
+            '[' => match skip_balanced_checked(s, i, '[', ']') {
+                Some(end) => {
+                    let interior = &s[i + 1..end - 1];
+                    out.push('[');
+                    if !interior.is_empty() {
+                        out.push('#');
+                        out.push_str(func);
+                        out.push('[');
+                        out.push_str(&escape_bracket_interior(interior, escape_refs));
+                        out.push(']');
+                    }
+                    out.push(']');
+                    i = end;
+                }
+                None => {
+                    out.push(c);
+                    i += 1;
+                }
+            },
+            _ => {
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// Diff two leaf items (no paren groups): when the text outside their
+/// top-level content brackets is identical, the interiors word-diff.
+/// Returns `None` when the scaffolds differ or either side has no brackets.
+fn diff_bracket_leaf(old: &str, new: &str) -> Option<Vec<DiffSpan>> {
+    let old_groups = scan_bracket_groups(old)?;
+    let new_groups = scan_bracket_groups(new)?;
+    if old_groups.1.len() != new_groups.1.len() {
+        return None;
+    }
+
+    let mut spans = Vec::new();
+    for (idx, (otext, ntext)) in old_groups.0.iter().zip(new_groups.0.iter()).enumerate() {
+        if otext != ntext {
+            return None;
+        }
+        spans.push(DiffSpan {
+            tag: SpanTag::Equal,
+            text: otext.to_string(),
+        });
+        if idx < old_groups.1.len() {
+            // The brackets are scaffold and must be re-emitted around the
+            // word-diff of the interior.
+            spans.push(DiffSpan {
+                tag: SpanTag::Equal,
+                text: "[".into(),
+            });
+            spans.extend(word_diff(&old_groups.1[idx], &new_groups.1[idx]));
+            spans.push(DiffSpan {
+                tag: SpanTag::Equal,
+                text: "]".into(),
+            });
+        }
+    }
+    Some(coalesce_spans(spans))
+}
+
+/// Split a leaf item into the text between top-level bracket groups and the
+/// bracket interiors. Returns `None` when there are no brackets at all.
+/// The text list has one more element than the interiors list.
+fn scan_bracket_groups(s: &str) -> Option<(Vec<&str>, Vec<String>)> {
+    let mut texts = Vec::new();
+    let mut interiors = Vec::new();
+    let mut text_start = 0;
+    let mut i = 0;
+
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        match c {
+            '"' => {
+                i += 1;
+                while i < s.len() {
+                    let sc = s[i..].chars().next().unwrap();
+                    i += sc.len_utf8();
+                    if sc == '\\' {
+                        if let Some(ec) = s[i..].chars().next() {
+                            i += ec.len_utf8();
+                        }
+                    } else if sc == '"' {
+                        break;
+                    }
+                }
+            }
+            '/' if s[i + 1..].starts_with("//") || s[i + 1..].starts_with("/*") => {
+                let rest = &s[i + 1..];
+                i = if rest.starts_with("//") {
+                    i + 1 + rest.find('\n').map_or(rest.len(), |p| p + 1)
+                } else {
+                    i + 1 + rest.find("*/").map_or(rest.len(), |p| p + 2)
+                };
+            }
+            // Brackets at any paren depth: dsek history entries nest their
+            // content brackets inside the entry's own parens.
+            '[' => match skip_balanced_checked(s, i, '[', ']') {
+                Some(end) => {
+                    texts.push(&s[text_start..i]);
+                    interiors.push(s[i + 1..end - 1].to_string());
+                    i = end;
+                    text_start = i;
+                }
+                None => i += 1,
+            },
+            _ => i += c.len_utf8(),
+        }
+    }
+    if interiors.is_empty() {
+        None
+    } else {
+        texts.push(&s[text_start..]);
+        Some((texts, interiors))
+    }
+}
+
+/// Escape a bracket interior for placement inside `#diff-added[...]` /
+/// `#diff-deleted[...]`: an unbalanced `]` must be escaped so the wrapper
+/// closes correctly, and on the deleted side refs and labels are suppressed
+/// like in other deleted content.
+fn escape_bracket_interior(s: &str, escape_refs: bool) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut depth: i32 = 0;
+    for ch in s.chars() {
+        match ch {
+            '[' => {
+                depth += 1;
+                result.push(ch);
+            }
+            ']' => {
+                if depth > 0 {
+                    depth -= 1;
+                    result.push(ch);
+                } else {
+                    result.push('\\');
+                    result.push(']');
+                }
+            }
+            '@' if escape_refs => {
+                result.push('\\');
+                result.push('@');
+            }
+            '<' if escape_refs => {
+                result.push('\\');
+                result.push('<');
+            }
+            _ => result.push(ch),
+        }
+    }
+    // A trailing odd number of backslashes would escape the wrapper's closing
+    // bracket; append a space to break the sequence.
+    let trailing_backslashes = result.chars().rev().take_while(|&c| c == '\\').count();
+    if trailing_backslashes % 2 != 0 {
+        result.push(' ');
+    }
+    result
+}
+
+/// Diff two code fragments structurally: descend into paren groups and diff
+/// their top-level comma-separated items (dsek history entries, argument
+/// lists, arrays). All structure is emitted as `Equal` spans — added items
+/// keep their code shape with bracket interiors wrapped, deleted items are
+/// commented out — so code is never placed inside a diff wrapper, where it
+/// would render as literal text. Real diff spans appear only inside bracket
+/// interiors of paired leaves. Returns `None` when the fragments cannot be
+/// handled structurally; the caller falls back to a plain word diff.
+fn diff_code_fragments(old: &str, new: &str) -> Option<Vec<DiffSpan>> {
+    if old == new {
+        return Some(vec![eq_span(old)]);
+    }
+    let old_frags = scan_code_fragments(old)?;
+    let new_frags = scan_code_fragments(new)?;
+    if old_frags.len() != new_frags.len() {
+        return None;
+    }
+
+    let mut spans = Vec::new();
+    for (of, nf) in old_frags.iter().zip(new_frags.iter()) {
+        match (of, nf) {
+            (CodeFrag::Text(ot), CodeFrag::Text(nt)) => {
+                if ot != nt {
+                    return None;
+                }
+                spans.push(eq_span(ot));
+            }
+            (CodeFrag::Group(og), CodeFrag::Group(ng)) => {
+                let oi = og.strip_prefix('(')?.strip_suffix(')')?;
+                let ni = ng.strip_prefix('(')?.strip_suffix(')')?;
+                if oi == ni {
+                    spans.push(eq_span(og));
+                } else {
+                    // The parens are structure and must survive verbatim.
+                    spans.push(eq_span("("));
+                    spans.extend(diff_group_interiors(oi, ni)?);
+                    spans.push(eq_span(")"));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(spans)
+}
+
+/// Diff the top-level comma items of two paren-group interiors. Items are
+/// compared by content; separators are re-emitted uniformly (a comma after
+/// every emitted item except the last), since code-mode whitespace between
+/// items is insignificant.
+fn diff_group_interiors(old: &str, new: &str) -> Option<Vec<DiffSpan>> {
+    let (old_items, old_tail) = split_top_level_commas(old);
+    let (new_items, new_tail) = split_top_level_commas(new);
+    let old_contents: Vec<&str> = old_items.iter().map(|it| it.content).collect();
+    let new_contents: Vec<&str> = new_items.iter().map(|it| it.content).collect();
+
+    let text_diff = TextDiff::configure()
+        .algorithm(Algorithm::Patience)
+        .diff_slices(&old_contents, &new_contents);
+
+    // Items equal up to trailing whitespace produce adjacent Delete and
+    // Insert ops instead of a Replace; merge those so the paired-item logic
+    // (recursion, leaf diffing) gets a chance before falling back to
+    // wrapping both sides whole.
+    let mut ops: Vec<DiffOp> = Vec::new();
+    for op in text_diff.ops().iter().copied() {
+        match (ops.last_mut(), op) {
+            (
+                Some(DiffOp::Delete {
+                    old_index, old_len, ..
+                }),
+                DiffOp::Insert {
+                    new_index, new_len, ..
+                },
+            ) => {
+                let idx = *old_index;
+                let len = *old_len;
+                *ops.last_mut().unwrap() = DiffOp::Replace {
+                    old_index: idx,
+                    old_len: len,
+                    new_index,
+                    new_len,
+                };
+            }
+            (
+                Some(DiffOp::Insert {
+                    new_index, new_len, ..
+                }),
+                DiffOp::Delete {
+                    old_index, old_len, ..
+                },
+            ) => {
+                let idx = *new_index;
+                let len = *new_len;
+                *ops.last_mut().unwrap() = DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index: idx,
+                    new_len: len,
+                };
+            }
+            _ => ops.push(op),
+        }
+    }
+
+    // Each emitted item is (leading_ws, transformed content); the item's
+    // transform decides the tag. Structure itself is always Equal.
+    let mut parts: Vec<(String, bool)> = Vec::new(); // (text, from_new_side)
+    for op in ops {
+        match op {
+            DiffOp::Equal { old_index, len, .. } => {
+                for item in &old_items[old_index..old_index + len] {
+                    parts.push((format!("{}{}", item.leading_ws, item.content), false));
+                }
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                for item in &old_items[old_index..old_index + old_len] {
+                    parts.push((
+                        format!("{}{}", item.leading_ws, wrap_or_comment_old(item.content)),
+                        false,
+                    ));
+                }
+            }
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                for item in &new_items[new_index..new_index + new_len] {
+                    parts.push((
+                        format!(
+                            "{}{}",
+                            item.leading_ws,
+                            wrap_bracket_interiors(item.content, "diff-added", false)
+                        ),
+                        true,
+                    ));
+                }
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                let paired = old_len.min(new_len);
+                for k in 0..paired {
+                    let o = &old_items[old_index + k];
+                    let n = &new_items[new_index + k];
+                    parts.extend(paired_item_parts(o, n));
+                }
+                for item in &old_items[old_index + paired..old_index + old_len] {
+                    parts.push((
+                        format!(
+                            "{}{}",
+                            item.leading_ws,
+                            wrap_bracket_interiors(item.content, "diff-deleted", true)
+                        ),
+                        false,
+                    ));
+                }
+                for item in &new_items[new_index + paired..new_index + new_len] {
+                    parts.push((
+                        format!(
+                            "{}{}",
+                            item.leading_ws,
+                            wrap_bracket_interiors(item.content, "diff-added", false)
+                        ),
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
+    let tail = if new_items.is_empty() {
+        old_tail
+    } else {
+        new_tail
+    };
+    let mut spans = Vec::new();
+    for (idx, (text, _)) in parts.iter().enumerate() {
+        spans.push(eq_span(text));
+        if idx + 1 != parts.len() {
+            spans.push(eq_span(","));
+        }
+    }
+    if !parts.is_empty() {
+        spans.push(eq_span(tail));
+    }
+    Some(spans)
+}
+
+/// Flatten spans into structural text: Equal spans pass through raw; real
+/// diff spans are rendered as `#diff-deleted[...]` / `#diff-added[...]`
+/// wrappers (with the deleted-side ref escaping), since the flatten step
+/// re-emits them as literal code.
+fn spans_to_text(spans: &[DiffSpan]) -> String {
+    let mut out = String::new();
+    for span in stabilize_spans(spans) {
+        if span.text.is_empty() {
+            continue;
+        }
+        match span.tag {
+            SpanTag::Equal => out.push_str(&span.text),
+            SpanTag::Deleted => {
+                out.push_str("#diff-deleted[");
+                out.push_str(&escape_bracket_interior(&span.text, true));
+                out.push(']');
+            }
+            SpanTag::Inserted => {
+                out.push_str("#diff-added[");
+                out.push_str(&escape_bracket_interior(&span.text, false));
+                out.push(']');
+            }
+        }
+    }
+    out
+}
+
+/// Emit the parts for two comma items in a Replace op: recursion when
+/// possible, leaf bracket diffing next, and as the last resort a commented
+/// old side plus a bare new side (a string or code value cannot carry a
+/// highlight, and duplicating it would produce duplicate dict keys).
+fn paired_item_parts(o: &CodeItem<'_>, n: &CodeItem<'_>) -> Vec<(String, bool)> {
+    if o.content == n.content {
+        return vec![(format!("{}{}", o.leading_ws, o.content), false)];
+    }
+    if let Some(s) = diff_code_fragments(o.content, n.content) {
+        return vec![(format!("{}{}", o.leading_ws, spans_to_text(&s)), true)];
+    }
+    if let Some(s) = diff_bracket_leaf(o.content, n.content) {
+        return vec![(format!("{}{}", o.leading_ws, spans_to_text(&s)), true)];
+    }
+    // The comment must be line-terminated: the separator logic appends the
+    // comma (harmless inside the comment line), so the new side starts with
+    // an explicit newline to escape the commented line.
+    vec![
+        (
+            format!("{}{}", o.leading_ws, comment_out_item(o.content)),
+            false,
+        ),
+        (
+            format!("\n{}{}", n.leading_ws, wrap_or_add_new(n.content)),
+            true,
+        ),
+    ]
+}
+
+/// Comment out a deleted code item, line by line (the established code-mode
+/// deletion convention; used when an item has no content brackets to wrap).
+fn comment_out_item(s: &str) -> String {
+    s.lines()
+        .map(|line| format!("// {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Deleted side of the last-resort pair fallback: keep the code shape with
+/// bracket interiors struck when the item has content brackets (the entry
+/// still renders, struck through); comment it out when it has none (a bare
+/// string or code value cannot carry a highlight, and duplicating it would
+/// produce duplicate dict keys).
+fn wrap_or_comment_old(old_item: &str) -> String {
+    if scan_bracket_groups(old_item).is_some() {
+        wrap_bracket_interiors(old_item, "diff-deleted", true)
+    } else {
+        comment_out_item(old_item)
+    }
+}
+
+/// Added side of the last-resort pair fallback: wrap bracket interiors when
+/// present, otherwise pass the item through bare.
+fn wrap_or_add_new(new_item: &str) -> String {
+    if scan_bracket_groups(new_item).is_some() {
+        wrap_bracket_interiors(new_item, "diff-added", false)
+    } else {
+        new_item.to_string()
+    }
+}
+
+fn eq_span(text: &str) -> DiffSpan {
+    DiffSpan {
+        tag: SpanTag::Equal,
+        text: text.to_string(),
+    }
 }
 
 /// Tokenize text for diffing: ASCII alphanumeric runs form word tokens,
@@ -496,6 +1138,64 @@ fn word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan> {
 }
 
 /// Merge adjacent spans that have the same tag.
+/// Re-merge diff spans so that no Deleted/Inserted span ends with an
+/// unbalanced `[`: a code-context bracket inside a diff wrapper would swallow
+/// the wrapper's closing bracket and break the document (e.g. a deleted
+/// dsek `#remove[...]` construct split into `[`-bearing fragments). A span
+/// that opens more brackets than it closes absorbs following spans of any
+/// tag until the brackets balance; if they never do, its `#` is escaped so
+/// the leftover brackets render as literal text.
+pub(crate) fn stabilize_spans(spans: &[DiffSpan]) -> Vec<DiffSpan> {
+    let mut result: Vec<DiffSpan> = Vec::new();
+    let mut idx = 0;
+    while idx < spans.len() {
+        let span = &spans[idx];
+        idx += 1;
+        if span.tag == SpanTag::Equal || bracket_balance(&span.text) <= 0 {
+            // Equal spans are written raw, and a diff span that closes at
+            // least as many brackets as it opens is safe (escape_content
+            // escapes a surplus `]`). Only a net-open bracket needs merging.
+            result.push(span.clone());
+            continue;
+        }
+        // A diff span opening unbalanced brackets: absorb until balanced.
+        let mut merged = span.clone();
+        while bracket_balance(&merged.text) > 0 && idx < spans.len() {
+            let next = &spans[idx];
+            idx += 1;
+            merged.text.push_str(&next.text);
+            // Label spans absorbed into a wrapper lose their special
+            // handling; that is correct here since they are inside the
+            // deleted/added construct being re-merged.
+        }
+        if bracket_balance(&merged.text) > 0 {
+            // Never balances: escape the code trigger so the brackets render
+            // as literal text instead of breaking the wrapper.
+            merged.text = merged.text.replace('#', "\\#");
+        }
+        result.push(merged);
+    }
+    result
+}
+
+/// Net bracket balance of a text chunk: >= 0 means it closes everything it
+/// opens. Escaped characters are skipped.
+fn bracket_balance(s: &str) -> i32 {
+    let mut balance: i32 = 0;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '[' => balance += 1,
+            ']' => balance -= 1,
+            _ => {}
+        }
+    }
+    balance
+}
+
 fn coalesce_spans(spans: Vec<DiffSpan>) -> Vec<DiffSpan> {
     let mut result: Vec<DiffSpan> = Vec::new();
     for span in spans {
@@ -741,7 +1441,7 @@ mod tests {
         // bracket is tokenized recursively so its interior can be diffed.
         let tokens = tokenize_mixed("before #footnote[https://example.com] after");
         assert!(
-            tokens.iter().any(|t| *t == "#footnote"),
+            tokens.contains(&"#footnote"),
             "expected atomic #footnote token, got: {tokens:?}"
         );
         assert!(tokens.contains(&"["));

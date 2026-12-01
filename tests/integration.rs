@@ -439,3 +439,203 @@ fn test_resolution_clause_dropped_on_one_side_is_diffed() {
         "expected att to be diffed when it disappears:\n{output}"
     );
 }
+
+// dsek policy/guideline history entries: real documents apply the
+// constructor as `#show: policy.with(...)`, and history entries mix strings
+// (`meeting`, `who`) with content brackets (`change`). A grouped argument
+// like `history: ((...), (...))` diffs at the entry level: added/removed
+// entries keep their code shape with only bracket interiors wrapped (the
+// entry still renders, struck/underlined), and edited entries word-diff
+// inside their brackets.
+
+#[test]
+fn test_history_entry_added_wraps_bracket_interiors() {
+    let old = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (meeting: "VTM-extra 2022", change: [Tog bort kapitlet], who: "Styrelsen"),
+  ),
+)
+"#;
+    let new = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (meeting: "VTM-extra 2022", change: [Tog bort kapitlet], who: "Styrelsen"),
+    (meeting: "VTM 2023", change: [made some changes], who: [you]),
+  ),
+)
+"#;
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains(
+            "(meeting: \"VTM-extra 2022\", change: [Tog bort kapitlet], who: \"Styrelsen\"),"
+        ),
+        "old entry should stay verbatim:\n{output}"
+    );
+    assert!(
+        output.contains("(meeting: \"VTM 2023\", change: [#diff-added[made some changes]], who: [#diff-added[you]])"),
+        "new entry should wrap only the content-bracket interiors:\n{output}"
+    );
+    assert!(!output.contains("// #show: policy.with("));
+}
+
+#[test]
+fn test_history_entry_removed_keeps_code_shape_struck() {
+    let old = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (meeting: "VTM-extra 2022", change: [Tog bort kapitlet], who: "Styrelsen"),
+    (meeting: "VTM 2023", change: [made some changes], who: [you]),
+  ),
+)
+"#;
+    let new = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (meeting: "VTM-extra 2022", change: [Tog bort kapitlet], who: "Styrelsen"),
+  ),
+)
+"#;
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("change: [#diff-deleted[made some changes]], who: [#diff-deleted[you]]"),
+        "removed entry should wrap bracket interiors with diff-deleted:\n{output}"
+    );
+    assert!(!output.contains("// (meeting: \"VTM 2023\""));
+}
+
+#[test]
+fn test_history_entry_edited_word_diffs_inside_brackets() {
+    let old = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (meeting: "VTM-extra 2022", change: [Tog bort kapitlet], who: "Styrelsen"),
+  ),
+)
+"#;
+    let new = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (meeting: "VTM-extra 2022", change: [Tog bort kapitlet om typdiff], who: "Styrelsen"),
+  ),
+)
+"#;
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("change: [Tog bort kapitlet#diff-added[ om typdiff]]"),
+        "expected word-level diff inside the edited entry:\n{output}"
+    );
+}
+
+#[test]
+fn test_history_entry_string_field_edit_comments_old_side() {
+    // A string value cannot carry a highlight inside code mode; duplicating
+    // it would produce duplicate dict keys. The old line is commented out
+    // and the new one passes through.
+    let old = r#"#show: policy.with(
+  history: (
+    (meeting: "VTM-extra 2022", change: [Tog bort kapitlet], who: "Styrelsen"),
+  ),
+)
+"#;
+    let new = r#"#show: policy.with(
+  history: (
+    (meeting: "VTM 2023", change: [Tog bort kapitlet], who: "Styrelsen"),
+  ),
+)
+"#;
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("// meeting: \"VTM-extra 2022\""),
+        "old string field should be commented out:\n{output}"
+    );
+    assert!(
+        output.contains("meeting: \"VTM 2023\""),
+        "new string field should pass through bare:\n{output}"
+    );
+}
+
+#[test]
+fn test_history_entry_edited_and_added_in_same_call() {
+    let old = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (meeting: "VTM-extra 2022", change: [Tog bort kapitlet], who: "Styrelsen"),
+  ),
+)
+"#;
+    let new = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (meeting: "VTM-extra 2022", change: [Tog bort kapitlet om typdiff], who: "Styrelsen"),
+    (meeting: "VTM 2023", change: [made some changes], who: [you]),
+  ),
+)
+"#;
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("change: [Tog bort kapitlet#diff-added[ om typdiff]]"),
+        "edited entry should word-diff:\n{output}"
+    );
+    assert!(
+        output.contains("(meeting: \"VTM 2023\", change: [#diff-added[made some changes]]"),
+        "added entry should wrap bracket interiors:\n{output}"
+    );
+    assert!(!output.contains("// #show: policy.with("));
+}
+
+#[test]
+fn test_history_added_plain_argument_gets_wrapped() {
+    // The generic case: a simple argument added to a call's paren group.
+    let old = "#foo(a: [x])\n";
+    let new = "#foo(a: [x], b: [y])\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#foo(a: [x], b: [#diff-added[y]])"),
+        "added argument should keep code shape with wrapped bracket:\n{output}"
+    );
+}
+
+#[test]
+fn test_dsek_highlight_constructs_deleted_whole() {
+    // dsek documents use their own #remove[..]/#add[..] highlight functions.
+    // A diff span must never end with an unbalanced code-context bracket —
+    // it would swallow the wrapper's closing bracket — so the construct is
+    // deleted whole.
+    let old = "Bilen är #remove[dyr].\n";
+    let new = "Bilen är dyr.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#diff-deleted[#remove[dyr]]"),
+        "expected the construct deleted whole:\n{output}"
+    );
+}
+
+#[test]
+fn test_dsek_highlight_constructs_added_whole() {
+    let old = "Bilen är dyr.\n";
+    let new = "Bilen är #add[dyr]bil.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    // The construct stays whole inside the wrapper; the trailing inserted
+    // word after it is also part of the added span.
+    assert!(
+        output.contains("#diff-added[#add[dyr]bil]"),
+        "expected the construct added whole:\n{output}"
+    );
+}

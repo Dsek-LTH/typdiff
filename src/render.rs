@@ -200,6 +200,9 @@ fn render_modified(kind: &BlockKind, spans: &[DiffSpan], out: &mut String) {
 
 /// Render diff spans with markup for deleted/inserted text.
 fn render_spans(spans: &[DiffSpan], out: &mut String) {
+    // Re-merge spans that would place an unbalanced code-context bracket
+    // inside a wrapper (breaks the document); see stabilize_spans.
+    let spans = &crate::diff::stabilize_spans(spans)[..];
     let mut prev_was_diff = false;
     for span in spans {
         if span.text.is_empty() {
