@@ -459,6 +459,37 @@ fn test_term_item_replaced_keeps_colon_outside_diff_wrapper() {
 }
 
 #[test]
+fn test_added_term_item_nested_items_newline_outside_wrapper() {
+    // A whole added term item with nested list items: the description's
+    // trailing newline must render OUTSIDE the wrapper — inside, the closing
+    // ] lands next to the "- att" line and Typst no longer parses the
+    // following lines as a list.
+    let old = "";
+    let new = "/ Åligganden:\n  Det åligger Coach\n  - att hålla i fotbollslagets träningar och verksamhet.\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#diff-added[Det åligger Coach]\n  - att #diff-added["),
+        "expected the newline outside the description wrapper:\n{output}"
+    );
+    assert!(!output.contains("#diff-added[Det åligger Coach\n"));
+}
+
+#[test]
+fn test_deleted_term_item_empty_description_no_empty_wrapper() {
+    // Without indentation the term description is empty (the text after it
+    // is a separate paragraph): no empty #diff-deleted[] wrapper.
+    let old = "/ Åligganden:\nDet åligger Coach\n- att hålla i fotbollslagets träningar och verksamhet.\n";
+    let new = "";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(output.contains("/ #diff-deleted[Åligganden]:"));
+    assert!(!output.contains("#diff-deleted[]"));
+}
+
+#[test]
 fn test_added_content_literal_brackets_wrap_with_text() {
     // Bare [square brackets] in markup content are literal text (they only
     // mean content in code mode): a [PLACEHOLDER] wraps together with its

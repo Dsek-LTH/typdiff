@@ -219,13 +219,17 @@ fn render_term_description(description: &str, func: &str, escape_refs: bool, out
         .iter()
         .any(|s| crate::diff::nested_item_prefix(s).is_some());
     if !has_items {
-        write!(
-            out,
-            "#{}[{}]",
-            func,
-            escape_content(description, escape_refs)
-        )
-        .unwrap();
+        // An empty (or whitespace-only) description gets no wrapper: the
+        // colon alone is the whole rendering.
+        if !description.trim().is_empty() {
+            write!(
+                out,
+                "#{}[{}]",
+                func,
+                escape_content(description, escape_refs)
+            )
+            .unwrap();
+        }
         return;
     }
     for seg in segs {
@@ -240,8 +244,17 @@ fn render_term_description(description: &str, func: &str, escape_refs: bool, out
                     out.push('\n');
                 }
             }
+            // A trailing newline is a separator, not content: inside the
+            // wrapper it makes the closing ] land next to the following
+            // "- att" line, which Typst then fails to parse as a list.
             None => {
-                write!(out, "#{}[{}]", func, escape_content(seg, escape_refs)).unwrap();
+                let body = seg.strip_suffix('\n').unwrap_or(seg);
+                if !body.is_empty() {
+                    write!(out, "#{}[{}]", func, escape_content(body, escape_refs)).unwrap();
+                }
+                if body.len() != seg.len() {
+                    out.push('\n');
+                }
             }
         }
     }
