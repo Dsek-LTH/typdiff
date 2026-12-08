@@ -893,3 +893,67 @@ fn test_dsek_highlight_constructs_added_whole() {
         "expected the construct added whole:\n{output}"
     );
 }
+
+#[test]
+fn test_history_trailing_comma_preserved_for_one_entry_group() {
+    // A trailing comma is load-bearing in Typst: `history: ((entry),)` is a
+    // one-element array, while `history: ((entry))` is a grouped dict (whose
+    // values then feed `for entry in history`). The diff output must keep it.
+    // Real-world trigger: a string field edited inside the single entry, so
+    // the entry itself is a paired Replace item.
+    let old = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (
+      meeting: "HTM1 2026",
+      change: [Ursprungligt utkast],
+      who: "Ludwig och Tristan",
+    ),
+  ),
+)
+"#;
+    let new = r#"#show: policy.with(
+  subject: "ekonomi",
+  history: (
+    (
+      meeting: [HTM1 2026],
+      change: [Ursprungligt utkast färdigställt],
+      who: [Ludwig och Tristan],
+    ),
+  ),
+)
+"#;
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("],\n    ),\n  ),\n)"),
+        "trailing commas of both one-item groups must survive:\n{output}"
+    );
+}
+
+#[test]
+fn test_history_no_trailing_comma_not_introduced() {
+    // The inverse: when the source has no trailing comma, the diff must not
+    // add one — `(entry)` staying a grouped expression is the source's
+    // semantics, and inventing `(entry,)` would change it.
+    let old = r#"#show: policy.with(
+  history: (
+    (meeting: "A", change: [Old], who: "X")
+  )
+)
+"#;
+    let new = r#"#show: policy.with(
+  history: (
+    (meeting: "A", change: [New], who: "X")
+  )
+)
+"#;
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        !output.contains("]\n  ),\n)"),
+        "no trailing comma should be invented:\n{output}"
+    );
+}

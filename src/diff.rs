@@ -357,9 +357,12 @@ struct CodeItem<'a> {
 
 /// Split a paren-group interior on its top-level commas into items plus the
 /// trailing whitespace after the last comma (or the whole interior when
-/// there are no items). Strings, comments, and nested paren groups do not
-/// split.
-fn split_top_level_commas(s: &str) -> (Vec<CodeItem<'_>>, &str) {
+/// there are no items). The third element says whether the interior ends
+/// with a top-level trailing comma: in Typst that comma is load-bearing for
+/// one-item groups (`(x,)` is a one-element array, `(x)` is a grouped
+/// expression), so it must survive diffing. Strings, comments, and nested
+/// paren groups do not split.
+fn split_top_level_commas(s: &str) -> (Vec<CodeItem<'_>>, &str, bool) {
     let mut comma_positions = Vec::new();
     let mut depth: usize = 0;
     let mut i = 0;
@@ -415,13 +418,17 @@ fn split_top_level_commas(s: &str) -> (Vec<CodeItem<'_>>, &str) {
 
     let mut items = Vec::new();
     let mut tail = "";
+    let mut trailing_comma = false;
     let last_idx = bounds.len().saturating_sub(1);
     for (idx, segment) in bounds.iter().enumerate() {
         let trimmed_start = segment.trim_start();
         let content = trimmed_start.trim_end();
         if content.is_empty() && idx == last_idx {
-            // Whitespace-only final segment: tail, not an item.
+            // Whitespace-only final segment: tail, not an item. A whitespace
+            // tail can only follow a comma, so this is a trailing comma —
+            // except for a wholly empty interior, which has none.
             tail = segment;
+            trailing_comma = !comma_positions.is_empty();
             break;
         }
         items.push(CodeItem {
@@ -434,7 +441,7 @@ fn split_top_level_commas(s: &str) -> (Vec<CodeItem<'_>>, &str) {
             tail = &trimmed_start[content.len()..];
         }
     }
-    (items, tail)
+    (items, tail, trailing_comma)
 }
 
 /// Wrap the content brackets of an added or deleted code item for highlight:
@@ -686,11 +693,14 @@ fn diff_code_fragments(old: &str, new: &str) -> Option<Vec<DiffSpan>> {
 
 /// Diff the top-level comma items of two paren-group interiors. Items are
 /// compared by content; separators are re-emitted uniformly (a comma after
-/// every emitted item except the last), since code-mode whitespace between
-/// items is insignificant.
+/// every emitted item), since code-mode whitespace between items is
+/// insignificant. The comma after the last item follows the side the tail is
+/// taken from: a trailing comma is significant in Typst for one-item groups
+/// (`(x,)` is a one-element array, `(x)` is a grouped expression), so it is
+/// preserved rather than dropped.
 fn diff_group_interiors(old: &str, new: &str) -> Option<Vec<DiffSpan>> {
-    let (old_items, old_tail) = split_top_level_commas(old);
-    let (new_items, new_tail) = split_top_level_commas(new);
+    let (old_items, old_tail, old_trailing_comma) = split_top_level_commas(old);
+    let (new_items, new_tail, new_trailing_comma) = split_top_level_commas(new);
     let old_contents: Vec<&str> = old_items.iter().map(|it| it.content).collect();
     let new_contents: Vec<&str> = new_items.iter().map(|it| it.content).collect();
 
@@ -818,10 +828,17 @@ fn diff_group_interiors(old: &str, new: &str) -> Option<Vec<DiffSpan>> {
     } else {
         new_tail
     };
+    // The tail comes from the new side when it has items, otherwise from the
+    // old side; keep the trailing comma consistent with that side.
+    let trailing_comma = if new_items.is_empty() {
+        old_trailing_comma
+    } else {
+        new_trailing_comma
+    };
     let mut spans = Vec::new();
     for (idx, (text, _)) in parts.iter().enumerate() {
         spans.push(eq_span(text));
-        if idx + 1 != parts.len() {
+        if idx + 1 != parts.len() || trailing_comma {
             spans.push(eq_span(","));
         }
     }
