@@ -970,16 +970,20 @@ fn eq_span(text: &str) -> DiffSpan {
     }
 }
 
-/// The fixed prefix of a nested list-item line inside a term-item description:
-/// leading whitespace, the list marker (`-`, `+`, `/`, or `1.`-style enum),
-/// the whitespace after it, and — for dsek resolution clauses — the standalone
+/// The fixed prefix of a nested structural line inside a term-item
+/// description or content-block interior: leading whitespace, the line
+/// marker (`-`, `+`, `/`, `=…` heading run, or `1.`-style enum), the
+/// whitespace after it, and — for dsek resolution clauses — the standalone
 /// word `att` plus its trailing whitespace. Returns `(prefix, rest)`, or
-/// `None` for lines that do not start a list item.
+/// `None` for lines that do not start a structural line.
 pub(crate) fn nested_item_prefix(s: &str) -> Option<(&str, &str)> {
     let after_indent = s.trim_start();
     let indent = &s[..s.len() - after_indent.len()];
     let marker_len = if after_indent.starts_with(['-', '+', '/']) {
         1
+    } else if after_indent.starts_with('=') {
+        // Heading markers are runs of `=` ("=", "==", …).
+        after_indent.chars().take_while(|&c| c == '=').count()
     } else {
         let digits = after_indent
             .chars()
@@ -1037,21 +1041,23 @@ pub(crate) fn split_description_segments(desc: &str) -> Vec<&str> {
     segs
 }
 
-/// Spans for a single added/removed description segment: a nested list item
-/// keeps its prefix (indent, marker, `att` clause) as Equal scaffold and wraps
-/// only the item body; a plain text segment wraps whole.
+/// Spans for a single added/removed description segment (or structural line
+/// inside a content-block interior): the line keeps its prefix (indent,
+/// marker, `att` clause) as Equal scaffold and wraps only the body; a plain
+/// text segment wraps whole. Trailing newlines are separators, not content:
+/// stripped from the body and re-emitted as Equal.
 fn item_segment_spans(seg: &str, tag: SpanTag) -> Vec<DiffSpan> {
     match nested_item_prefix(seg) {
         Some((prefix, rest)) => {
             let mut spans = vec![eq_span(prefix)];
-            let body = rest.strip_suffix('\n').unwrap_or(rest);
+            let body = rest.trim_end_matches('\n');
             if !body.is_empty() {
                 spans.push(DiffSpan {
                     tag,
                     text: body.into(),
                 });
             }
-            if body.len() != rest.len() {
+            for _ in 0..rest.len() - body.len() {
                 spans.push(eq_span("\n"));
             }
             spans
@@ -1421,27 +1427,44 @@ const SENTENCE_SIMILARITY_THRESHOLD: f32 = 0.7;
 /// miss only degrades that region to word-level granularity.
 const ABBREVIATIONS: [&str; 7] = ["t.ex.", "bl.a.", "d.v.s.", "m.m.", "o.s.v.", "osv.", "etc."];
 
-/// Group a token stream into sentences: a standalone `.`/`!`/`?` token ends
-/// a sentence when the next token starts with whitespace (the tokenizer
-/// attaches whitespace to the following word) AND the token is outside any
-/// bracket group — a boundary inside `[...]`/`(...)` would wrap an
-/// unbalanced construct (e.g. a multi-line `#footnote[` whose `]` comes
-/// sentences later) into whole-sentence diff spans. The last token closes
-/// the final sentence. Sentence texts are contiguous slices that
-/// concatenate back to `s` verbatim. Abbreviations ("t.ex.") do not split.
+/// Group a token stream into units: sentences (`.`/`!`/`?` + whitespace,
+/// outside code brackets, not an abbreviation) and structural lines
+/// (headings `=…`, list items `-`/`+`/`/`/`N.` at line start — their
+/// markers can then stay bare while their content diffs). The last token
+/// closes the final unit. Unit texts are contiguous slices that concatenate
+/// back to `s` verbatim.
+///
+/// Only CODE-context brackets count for the sentence-boundary guard (a `[`
+/// directly after a call token): a diff span containing an unbalanced code
+/// bracket breaks the document (it swallows or escapes the wrapper's
+/// closing bracket). Literal markup brackets (`[SYFTE]`) are harmless and
+/// do not suppress boundaries — content constructs like `#columns(2)[…]`
+/// span the whole interior, so suppressing boundaries inside them would
+/// defeat the structural-line splitting.
 fn partition_sentences<'a>(s: &'a str, tokens: &[&'a str]) -> Vec<&'a str> {
     let mut sentences = Vec::new();
     let mut offset = 0;
     let mut sent_start = 0;
-    let mut depth: i32 = 0;
+    let mut code_depth: i32 = 0;
+    let mut at_line_start = true;
     for (idx, tok) in tokens.iter().enumerate() {
-        offset += tok.len();
-        match *tok {
-            "[" | "(" => depth += 1,
-            "]" | ")" => depth -= 1,
-            _ => {}
+        let marker_line =
+            at_line_start && (*tok == "-" || *tok == "/" || tok.chars().all(|c| c == '='));
+        if marker_line && offset > sent_start {
+            sentences.push(&s[sent_start..offset]);
+            sent_start = offset;
         }
-        let ends_sentence = depth <= 0
+        offset += tok.len();
+        // Code brackets: a `[` directly after a call token opens content;
+        // any `]` inside an open code bracket closes the innermost one.
+        if *tok == "[" {
+            if idx > 0 && tokens[idx - 1].starts_with('#') {
+                code_depth += 1;
+            }
+        } else if *tok == "]" && code_depth > 0 {
+            code_depth -= 1;
+        }
+        let ends_sentence = code_depth <= 0
             && matches!(*tok, "." | "!" | "?")
             && tokens
                 .get(idx + 1)
@@ -1453,6 +1476,13 @@ fn partition_sentences<'a>(s: &'a str, tokens: &[&'a str]) -> Vec<&'a str> {
             sentences.push(&s[sent_start..offset]);
             sent_start = offset;
         }
+        // Whitespace tokens keep/establish line-start state; a "\n" starts a
+        // new line anywhere. Any other token means mid-line.
+        at_line_start = if tok.chars().all(char::is_whitespace) {
+            at_line_start || tok.contains('\n')
+        } else {
+            false
+        };
     }
     sentences
 }
@@ -1563,8 +1593,37 @@ fn sentence_replace(spans: &mut Vec<DiffSpan>, old: &[&str], new: &[&str]) {
             flush_pending(spans, &mut pending_del, &mut pending_ins);
             spans.extend(token_diff_spans(old[k], new[k]));
         } else {
-            pending_del.push(old[k]);
-            pending_ins.push(new[k]);
+            match (nested_item_prefix(old[k]), nested_item_prefix(new[k])) {
+                // Two structural lines sharing a marker (a renamed heading, a
+                // rewritten list item): the marker is structure and stays
+                // bare; the bodies render whole (the pair already failed the
+                // similarity gate). Emitted immediately so the marker stays
+                // attached to its own body.
+                (Some((old_prefix, old_rest)), Some((new_prefix, _)))
+                    if old_prefix == new_prefix =>
+                {
+                    flush_pending(spans, &mut pending_del, &mut pending_ins);
+                    spans.push(eq_span(old_prefix));
+                    let old_body = old_rest.strip_suffix('\n').unwrap_or(old_rest);
+                    let new_rest = &new[k][new_prefix.len()..];
+                    let new_body = new_rest.strip_suffix('\n').unwrap_or(new_rest);
+                    spans.push(DiffSpan {
+                        tag: SpanTag::Deleted,
+                        text: old_body.into(),
+                    });
+                    spans.push(DiffSpan {
+                        tag: SpanTag::Inserted,
+                        text: new_body.into(),
+                    });
+                    if old_body.len() != old_rest.len() || new_body.len() != new_rest.len() {
+                        spans.push(eq_span("\n"));
+                    }
+                }
+                _ => {
+                    pending_del.push(old[k]);
+                    pending_ins.push(new[k]);
+                }
+            }
         }
     }
     flush_pending(spans, &mut pending_del, &mut pending_ins);

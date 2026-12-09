@@ -54,6 +54,45 @@ fn test_paragraph_word_change() {
 }
 
 #[test]
+fn test_renamed_heading_inside_content_block_keeps_marker() {
+    // A renamed heading inside a content block: the == marker is structure
+    // and stays bare; only the title is diffed (comp-self2.typ).
+    let old = "#appendix(\"X\")[\n  == Sexmästeriet\n  - Hovmästare\n]\n";
+    let new = "#appendix(\"X\")[\n  == Något helt annat\n  - Hovmästare\n]\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("== #diff-deleted[Sexmästeriet]#diff-added[Något helt annat]"),
+        "expected the heading marker bare with diffed title:\n{output}"
+    );
+    assert!(!output.contains("#diff-deleted[== "));
+    // The untouched list item below stays bare.
+    assert!(output.contains("- Hovmästare"));
+}
+
+#[test]
+fn test_deleted_section_inside_content_block_keeps_structure() {
+    // A deleted section (heading + list items) inside a content block:
+    // coalesces into ONE wrapper containing the section's markup (user's
+    // comp-self.typ), the next section's heading marker stays untouched.
+    let old = "#appendix(\"X\")[\n  == Källarmästeriet\n  - Trädgårdsmästare\n  - Bilansvarig\n\n  == Aktivitetsutskottet\n  - Idrottsförman\n]\n";
+    let new = "#appendix(\"X\")[\n  == Aktivitetsutskottet\n  - Idrottsförman\n]\n";
+    let output = run_diff(old, new);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#diff-deleted[== Källarmästeriet\n  - Trädgårdsmästare\n  - Bilansvarig]"),
+        "expected the removed section as one wrapper:\n{output}"
+    );
+    assert!(
+        output.contains("== Aktivitetsutskottet\n  - Idrottsförman"),
+        "expected the next section untouched:\n{output}"
+    );
+    assert!(!output.contains("==]"), "no swallowed marker:\n{output}");
+}
+
+#[test]
 fn test_dissimilar_sentence_runs_group_delete_insert() {
     // When consecutive sentence pairs in a replace run are all dissimilar
     // (below the threshold), they group: both old sentences struck in one
