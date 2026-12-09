@@ -1,4 +1,5 @@
 use typst_syntax::{
+    SyntaxNode,
     ast::{self, AstNode, Expr},
     is_newline,
 };
@@ -13,8 +14,26 @@ pub fn parse(source: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut paragraph_buf = String::new();
 
-    for expr in markup.exprs() {
-        match expr {
+    // Iterate the root's CHILDREN, not `markup.exprs()`: exprs() skips
+    // non-expression children, and between two top-level code lines the
+    // source newline is exactly such a child (a Space node) — without it the
+    // "is this call alone on its line?" check below cannot see the line end.
+    let children: Vec<SyntaxNode> = markup.to_untyped().children().cloned().collect();
+    for (i, child) in children.iter().enumerate() {
+        let expr: Option<Expr<'_>> = child.cast();
+        if expr.is_none() {
+            // The `#` of a code expression is a separate child (its expr
+            // re-adds it via `node_text`) — skip. Any other non-expression
+            // child is whitespace: treat it like a Space expression.
+            let text = child.clone().into_text().to_string();
+            if !text.trim().is_empty() {
+                continue;
+            }
+            handle_space(&text, &mut paragraph_buf);
+            continue;
+        }
+        let expr = expr.unwrap();
+        match &expr {
             // ---- block-level elements ----
             Expr::Heading(h) => {
                 flush_paragraph(&mut paragraph_buf, &mut blocks);
@@ -70,31 +89,7 @@ pub fn parse(source: &str) -> Vec<Block> {
 
             // ---- inline elements (accumulate into paragraph) ----
             Expr::Space(_) => {
-                let text = node_text(&expr);
-                // Two consecutive Space nodes spanning a newline arise only when
-                // a comment was dropped between them (bare \n\n is always a
-                // Parbreak token, never two Space nodes). Reconstructing them
-                // verbatim would leave a blank or whitespace-only line, which
-                // Typst treats as a paragraph break. Drop the buffer's trailing
-                // indent and the duplicate newline so the two lines stay in one
-                // paragraph. The buffer may end in a newline plus indent when
-                // the dropped comment was itself indented.
-                let joined = match strip_newline_prefix(&text) {
-                    Some(rest) => {
-                        let line_start = paragraph_buf.trim_end_matches([' ', '\t']);
-                        if line_start.chars().next_back().is_some_and(is_newline) {
-                            paragraph_buf.truncate(line_start.len());
-                            paragraph_buf.push_str(rest);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    None => false,
-                };
-                if !joined {
-                    paragraph_buf.push_str(&text);
-                }
+                handle_space(&node_text(&expr), &mut paragraph_buf);
             }
             Expr::Text(_)
             | Expr::Linebreak(_)
@@ -119,17 +114,20 @@ pub fn parse(source: &str) -> Vec<Block> {
             }
 
             // ---- everything else: FuncCall, CodeBlock, etc. ----
-            // If we are mid-paragraph, keep the expression inline so it
-            // doesn't break the paragraph into fragments (e.g. #footnote[…]
-            // between sentences). Otherwise treat it as an atomic block.
+            // A call at the start of a paragraph is a block-level construct
+            // only when it is alone on its line (#table(...), #appendix(…)[…]
+            // with the line ending after it); when same-line text follows
+            // (#triv.name är en stödresurs…), it is inline content and the
+            // paragraph continues. Mid-paragraph calls always stay inline so
+            // they don't break the paragraph into fragments (e.g.
+            // #footnote[…] between sentences).
             _ => {
-                if paragraph_buf.trim().is_empty() {
+                let text = node_text(&expr);
+                if paragraph_buf.trim().is_empty() && child_ends_line(&children, i + 1) {
                     flush_paragraph(&mut paragraph_buf, &mut blocks);
-                    blocks.push(Block::FuncCall {
-                        content: node_text(&expr),
-                    });
+                    blocks.push(Block::FuncCall { content: text });
                 } else {
-                    paragraph_buf.push_str(&node_text(&expr));
+                    paragraph_buf.push_str(&text);
                 }
             }
         }
@@ -137,6 +135,55 @@ pub fn parse(source: &str) -> Vec<Block> {
 
     flush_paragraph(&mut paragraph_buf, &mut blocks);
     blocks
+}
+
+/// The Space-expression logic, shared with non-expression whitespace
+/// children (see `parse`).
+fn handle_space(text: &str, paragraph_buf: &mut String) {
+    // Two consecutive Space nodes spanning a newline arise only when a
+    // comment was dropped between them (bare \n\n is always a Parbreak
+    // token, never two Space nodes). Reconstructing them verbatim would
+    // leave a blank or whitespace-only line, which Typst treats as a
+    // paragraph break. Drop the buffer's trailing indent and the duplicate
+    // newline so the two lines stay in one paragraph. The buffer may end in
+    // a newline plus indent when the dropped comment was itself indented.
+    let joined = match strip_newline_prefix(text) {
+        Some(rest) => {
+            let line_start = paragraph_buf.trim_end_matches([' ', '\t']);
+            if line_start.chars().next_back().is_some_and(is_newline) {
+                paragraph_buf.truncate(line_start.len());
+                paragraph_buf.push_str(rest);
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+    if !joined {
+        paragraph_buf.push_str(text);
+    }
+}
+
+/// True when the child at `next` starts a new line or ends the document —
+/// i.e. the expression before it is alone on its line. A newline-bearing
+/// child (Space or parbreak) starts the next line; a whitespace-only child
+/// right before one does too.
+fn child_ends_line(children: &[SyntaxNode], next: usize) -> bool {
+    let Some(c) = children.get(next) else {
+        return true;
+    };
+    let text = c.clone().into_text().to_string();
+    if text.starts_with('\n') {
+        return true;
+    }
+    if !text.trim().is_empty() {
+        return false;
+    }
+    match children.get(next + 1) {
+        None => true,
+        Some(nc) => nc.clone().into_text().to_string().starts_with('\n'),
+    }
 }
 
 /// Extract the source text of a Markup body, trimming leading whitespace.

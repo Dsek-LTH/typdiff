@@ -20,17 +20,11 @@ pub fn render(results: &[DiffResult]) -> String {
     out.push_str(PREAMBLE);
     out.push('\n');
 
-    // Consecutive list-like blocks render tight (a single newline), like the
-    // source; other block boundaries get a blank line (paragraph break).
-    // Parbreaks are filtered out before diffing, so breaks are inserted
-    // here instead.
-    let mut prev_list: Option<bool> = None;
+    // Each block renders followed by one newline; Parbreak blocks render as
+    // the blank line itself. Parbreak blocks carry the source's inter-block
+    // spacing through the diff, so blocks that were adjacent in the source
+    // stay tight (no paragraph break invented).
     for result in results {
-        let is_list = is_list_like(result);
-        if !matches!((prev_list, is_list), (Some(true), true)) {
-            out.push('\n');
-        }
-        prev_list = Some(is_list);
         match result {
             DiffResult::Unchanged(block) => {
                 render_block(block, &mut out);
@@ -52,25 +46,6 @@ pub fn render(results: &[DiffResult]) -> String {
     }
 
     out
-}
-
-/// List-like results stay tight when consecutive (no paragraph break between
-/// list items).
-fn is_list_like(result: &DiffResult) -> bool {
-    match result {
-        DiffResult::Unchanged(block) | DiffResult::Added(block) | DiffResult::Deleted(block) => {
-            matches!(
-                block,
-                Block::ListItem { .. } | Block::EnumItem { .. } | Block::TermItem { .. }
-            )
-        }
-        DiffResult::Modified { kind, .. } => {
-            matches!(
-                kind,
-                BlockKind::ListItem | BlockKind::EnumItem { .. } | BlockKind::TermItem
-            )
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

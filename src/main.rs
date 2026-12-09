@@ -28,14 +28,11 @@ fn main() -> Result<()> {
     let new_source =
         fs::read_to_string(&cli.new).with_context(|| format!("failed to read {}", cli.new))?;
 
-    let old_blocks: Vec<_> = typdiff::parse::parse(&old_source)
-        .into_iter()
-        .filter(|b| !matches!(b, typdiff::Block::Parbreak))
-        .collect();
-    let new_blocks: Vec<_> = typdiff::parse::parse(&new_source)
-        .into_iter()
-        .filter(|b| !matches!(b, typdiff::Block::Parbreak))
-        .collect();
+    // Parbreak blocks are KEPT: they carry the source's inter-block spacing
+    // through the diff (they pair with each other and render as the blank
+    // line), so blocks that were adjacent in the source render tight.
+    let old_blocks: Vec<_> = typdiff::parse::parse(&old_source);
+    let new_blocks: Vec<_> = typdiff::parse::parse(&new_source);
 
     let diff_results = typdiff::diff::diff(&old_blocks, &new_blocks);
 

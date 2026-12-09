@@ -8,15 +8,9 @@ fn parses(rendered: &str) -> bool {
 }
 
 fn run_diff(old: &str, new: &str) -> String {
-    let old_blocks: Vec<_> = parse(old)
-        .into_iter()
-        .filter(|b| !matches!(b, typdiff::Block::Parbreak))
-        .collect();
-    let new_blocks: Vec<_> = parse(new)
-        .into_iter()
-        .filter(|b| !matches!(b, typdiff::Block::Parbreak))
-        .collect();
-    let results = diff(&old_blocks, &new_blocks);
+    // Parbreak blocks are kept, mirroring main.rs: they carry the source's
+    // inter-block spacing through the diff.
+    let results = diff(&parse(old), &parse(new));
     render(&results)
 }
 
@@ -51,6 +45,41 @@ fn test_paragraph_word_change() {
     // "old" should be deleted, "new" should be added (leading whitespace
     // attaches to the following word).
     assert!(output.contains("#diff-deleted[old]#diff-added[new]"));
+}
+
+#[test]
+fn test_paragraph_starting_with_funccall_stays_one_paragraph() {
+    // A func call at the START of a paragraph followed by same-line text is
+    // inline content, not a block-level call: the paragraph must not split
+    // (a self-diff used to insert a newline after #triv.name).
+    let src = "== Rubrik\n\n#triv.name är en stödresurs. #triv.name finns till för alla.\n";
+    let output = run_diff(src, src);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("#triv.name är en stödresurs."),
+        "expected the call inline with its paragraph:\n{output}"
+    );
+    assert!(!output.contains("#triv.name\när en stödresurs"));
+}
+
+#[test]
+fn test_self_diff_preserves_source_adjacency() {
+    // Diffing a document against itself must not insert paragraph breaks
+    // where the source had none: the heading and the paragraph below it are
+    // adjacent lines, the parbreak before "Nästa" is real.
+    let src = "== Våld och hot\nHotfulla eller våldsamma situationer.\n\nNästa stycke.\n";
+    let output = run_diff(src, src);
+
+    assert!(parses(&output), "output did not parse:\n{output}");
+    assert!(
+        output.contains("== Våld och hot\nHotfulla"),
+        "source-adjacent blocks must stay tight:\n{output}"
+    );
+    assert!(
+        output.contains("situationer.\n\nNästa stycke."),
+        "a real parbreak must stay a blank line:\n{output}"
+    );
 }
 
 #[test]
